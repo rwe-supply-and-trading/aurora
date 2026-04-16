@@ -9,7 +9,7 @@ python -u channelize.py submit-jobs 2025-11-30T18:00:00 2026-03-31T18:00:00 \
     --src-branch main \
     --dst-repo kafou/aurora-era5-samples \
     --dst-branch extend-2025 \
-    --token REDACTED_ARRAYLAKE_TOKEN \
+    --token "$ARRAYLAKE_TOKEN" \
     --times-at-once 56 \
     --cpus 4 \
     --coordination-location s3://icechunk-write-coordination/extend-era5-samples
