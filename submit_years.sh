@@ -9,7 +9,7 @@ END_TS="20251231180000"
 SRC_REPO="rwe/era5-0p25-6h-nonprod-ohio"
 SRC_BRANCH="main"
 DST_STORE="s3://kafou/aurora-era5-samples.zarr"
-TOKEN=""
+TOKEN="${ARRAYLAKE_TOKEN:?export ARRAYLAKE_TOKEN before running}"
 # number of 6-hourly timestamps per job (inclusive of its own start)
 TIMES_AT_ONCE=730
 
