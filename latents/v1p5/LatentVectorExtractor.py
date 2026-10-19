@@ -1,18 +1,27 @@
 #!/usr/bin/env python
 """Copyright (c) RWE Supply & Trading GmbH. Licensed under the MIT license."""
 
+import dataclasses
 import datetime
 import os
+import pickle
 
 import kafou_arraylake as arraylake
 import numpy as np
 import torch
 import xarray as xr
+from huggingface_hub import hf_hub_download
 
-from aurora import AuroraPretrained
+from aurora import AuroraV1p5, Batch
 from aurora.data import ERA5DataLoaderFOAM
+from aurora.insolation import insolation
 from aurora.latent import rollout_with_latents
 from aurora.rollout import rollout
+
+# Hourly sub-steps within each 6-hour rollout step.
+FINE_LEAD_TIMES = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+# ERA5 leaves sea-ice cover NaN over land; Aurora 1.5 expects zeros there.
+NAN_TO_ZERO_SURF_VARS = ("ci",)
 
 os.environ["PYTHONUNBUFFERED"] = "1"
 
@@ -82,6 +91,40 @@ def batch_to_tensor(batch):
     return torch.cat(tensors, dim=-1)
 
 
+def to_v1p5_batch(batch: Batch, static_vars: dict[str, torch.Tensor]) -> Batch:
+    """Add the static fields, insolation and renames Aurora 1.5 expects.
+
+    Args:
+        batch: Batch from ERA5DataLoaderFOAM.
+        static_vars: The 36 Aurora 1.5 static fields.
+
+    Returns:
+        A batch Aurora 1.5 can run on.
+
+    Raises:
+        ValueError: If any surface or atmospheric input contains NaN.
+    """
+    surf_vars = dict(batch.surf_vars)
+    # Aurora 1.5 log-transforms "scaled_" variables itself, so it takes raw snow depth.
+    surf_vars["scaled_sd"] = surf_vars.pop("sd")
+    for name in NAN_TO_ZERO_SURF_VARS:
+        surf_vars[name] = torch.nan_to_num(surf_vars[name], nan=0.0)
+
+    (time,) = batch.metadata.time
+    lat = batch.metadata.lat.numpy().astype(np.float32)
+    lon = batch.metadata.lon.numpy().astype(np.float32)
+    history_times = [time - datetime.timedelta(hours=6), time]
+    sol = insolation(history_times, lat, lon, enforce_2d=True)  # (T, H, W)
+    surf_vars["insolation"] = torch.from_numpy(sol[None].astype(np.float32))
+
+    for kind, variables in (("surface", surf_vars), ("atmospheric", batch.atmos_vars)):
+        nan_vars = [name for name, v in variables.items() if torch.isnan(v).any()]
+        if nan_vars:
+            raise ValueError(f"NaN in {kind} inputs at {time}: {nan_vars}")
+
+    return dataclasses.replace(batch, surf_vars=surf_vars, static_vars=static_vars)
+
+
 # ------------------------------------------------------
 # Aurora inference wrapper
 # ------------------------------------------------------
@@ -134,8 +177,17 @@ class LatentVectorExtractor:
 
         self.data_loader = ERA5DataLoaderFOAM(sample_ds=sample_ds, invariant_ds=inv_ds)
 
+        print("[LVE] Loading Aurora 1.5 static fields...")
+        static_path = hf_hub_download(
+            repo_id="microsoft/aurora",
+            filename="aurora-0.25-v1.5-static.pickle",
+            revision=AuroraV1p5.default_checkpoint_revision,
+        )
+        with open(static_path, "rb") as f:
+            self.static_vars = {k: torch.from_numpy(v) for k, v in pickle.load(f).items()}
+
         print("[LVE] Loading Aurora model checkpoint...")
-        self.model = AuroraPretrained()
+        self.model = AuroraV1p5()
         self.model.load_checkpoint()
         self.model.eval()
         self.model.to(device)
@@ -146,9 +198,14 @@ class LatentVectorExtractor:
         self,
         item: datetime.datetime,
         steps: int,
+        spatial_indices: list[int] | None = None,
     ) -> xr.Dataset:
         """
-        Run Aurora rollout and return full-grid latent vectors.
+        Run Aurora rollout and return hourly latent vectors.
+
+        Each of the `steps` 6-hour steps yields six hourly sub-step latents.
+        Pass `spatial_indices` to keep only those locations; subsetting per
+        step keeps host memory flat as the number of leads grows.
 
         Returns
         -------
@@ -161,20 +218,24 @@ class LatentVectorExtractor:
 
         print(f"\n[LVE.rollout_lvs] item={item} steps={steps}")
 
-        batch = self.data_loader[item]
+        batch = to_v1p5_batch(self.data_loader[item], self.static_vars)
 
         lvs = []
 
         with torch.inference_mode():
-            for step, (_pred, latent) in enumerate(rollout_with_latents(self.model, batch, steps)):
+            for step, (_pred, latent) in enumerate(
+                rollout_with_latents(self.model, batch, steps, fine_lead_times=FINE_LEAD_TIMES)
+            ):
                 # latent: (1, S, F) -> (S, F)
                 latent_np = latent.detach().to("cpu").numpy().squeeze(0)
+                if spatial_indices is not None:
+                    latent_np = latent_np[spatial_indices]
                 print(f"[LVE.rollout_lvs] step={step} latent_np.shape={latent_np.shape}")
                 lvs.append(latent_np)
 
         lv_arr = np.stack(lvs, axis=0).astype("float32", copy=False)
 
-        lead_time = np.arange(1, steps + 1, dtype="int64") * 6
+        lead_time = np.arange(1, steps * len(FINE_LEAD_TIMES) + 1, dtype="int64")
 
         out = xr.Dataset(
             data_vars={

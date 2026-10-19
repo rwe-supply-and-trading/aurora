@@ -4,13 +4,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # YYYYMMDDHHMMSS — first timestamp to include (inclusive)
-START_TS="20160101000000"
+START_TS="20250105180000"
 # YYYYMMDDHHMMSS — last timestamp to include (inclusive)
-END_TS="20251231180000"
+END_TS="20250112180000"
 
 SRC_REPO="rwe/era5-0p25-6h-nonprod-ohio"
 SRC_BRANCH="main"
-DST_STORE="s3://kafou/aurora-era5-samples.zarr"
+DST_STORE="s3://kafou/aurora-v1p5-era5-samples.zarr"
 TOKEN="${ARRAYLAKE_TOKEN:?export ARRAYLAKE_TOKEN before running}"
 # number of 6-hourly timestamps per job (inclusive of its own start)
 TIMES_AT_ONCE=730

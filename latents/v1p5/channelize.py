@@ -20,7 +20,7 @@ python -u channelize.py submit-jobs \
     2026-07-01T18:00:00 \
     --src-repo rwe/era5-0p25-6h-nonprod-ohio \
     --src-branch main \
-    --dst-store s3://kafou/aurora-era5-samples.zarr \
+    --dst-store s3://kafou/aurora-v1p5-era5-samples.zarr \
     --token "$ARRAYLAKE_TOKEN" \
     --times-at-once 120 \
     --cpus 4
@@ -72,7 +72,27 @@ INVARIANT_REPO = "rwe/era5-0p25-6h-nonprod-ohio"
 S3_PROFILE = "kafou"
 
 NAME_MAP = {
-    "sfc": {"VAR_2T": "2t", "MSL": "msl", "VAR_10U": "10u", "VAR_10V": "10v"},
+    "sfc": {
+        "VAR_2T": "2t",
+        "MSL": "msl",
+        "VAR_10U": "10u",
+        "VAR_10V": "10v",
+        # Additional Aurora 1.5 inputs.
+        "VAR_2D": "2d",
+        "TCWV": "tcwv",
+        "TCC": "tcc",
+        "VAR_100U": "100u",
+        "VAR_100V": "100v",
+        "VAR_SP": "sp",
+        "LCC": "lcc",
+        "MCC": "mcc",
+        "HCC": "hcc",
+        "SKT": "skt",
+        "STL1": "stl1",
+        "SWVL1": "swvl1",
+        "CI": "ci",
+        "SD": "sd",
+    },
     "pl": {"Z": "z", "U": "u", "V": "v", "T": "t", "Q": "q"},
     "inv": {"LSM": "lsm", "Z": "z", "SLT": "slt"},
 }

@@ -1,24 +1,12 @@
 {
   "era5": {
-    "description": "ERA5 0.25deg 6-hourly analysis, channelized for Aurora",
+    "description": "ERA5 0.25deg 6-hourly analysis, channelized for Aurora 1.5",
     "src_repo": "rwe/era5-0p25-6h-nonprod-ohio",
     "src_branch": "main",
-    "store": "s3://kafou/aurora-era5-samples.zarr",
+    "store": "s3://kafou/aurora-v1p5-era5-samples.zarr",
     "profile": "kafou",
-    "start": "2016-01-01T00:00:00",
-    "end": "2026-09-01T18:00:00",
-    "times_at_once": 730,
-    "cpus": 4,
-    "mem": "220G"
-  },
-  "ecmwf": {
-    "description": "ECMWF ENFO-T0 control member, channelized for Aurora",
-    "src_repo": "rwe/model-ecmwf-t0-nonprod-frankfurt",
-    "src_branch": "main",
-    "store": "s3://kafou/aurora-ecmwf-samples.zarr",
-    "profile": "kafou",
-    "start": "2016-01-01T00:00:00",
-    "end": "2026-06-01T18:00:00",
+    "start": "2025-01-05T18:00:00",
+    "end": "2025-01-12T18:00:00",
     "times_at_once": 730,
     "cpus": 4,
     "mem": "220G"

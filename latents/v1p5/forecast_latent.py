@@ -29,7 +29,8 @@ def initialize_dataset(
     Args:
         - store: Zarr store to initialize (e.g. S3 path)
         - init_times: Array of initialization times (datetime64)
-        - rollout_steps: Number of forecast steps (e.g. 16 for 6-hourly steps up to 4 days)
+        - rollout_steps: Number of 6-hour rollout steps, each stored as 6 hourly leads
+          (e.g. 8 for hourly leads up to 2 days)
         - lat_range: Optional tuple specifying (min_lat, max_lat) for spatial subsetting
         - lon_range: Optional tuple specifying (min_lon, max_lon) for spatial subsetting
 
@@ -37,7 +38,7 @@ def initialize_dataset(
         - None
 
     Creates:
-        Dimensions:         (init_time=N lead_time=rollout_steps, spatial_location=M, feature=1024)
+        Dimensions:     (init_time=N lead_time=6*rollout_steps, spatial_location=M, feature=1024)
         Coordinates:
             * feature       (feature) int64
             * init_time     (init_time) datetime64[ns]
@@ -133,7 +134,8 @@ def initialize_dataset(
         n_spatial = 259200
 
     # Get lead / valid time
-    lead_times = (np.arange(1, rollout_steps + 1) * 6).astype("int64")
+    # Each 6-hour rollout step yields six hourly sub-step leads.
+    lead_times = np.arange(1, rollout_steps * 6 + 1).astype("int64")
 
     # Generate Coordinate xr.Dataset
     logger.info("[INIT] Writing coordinates...")
@@ -210,7 +212,7 @@ def run_worker(*, start_time: str, end_time: str, store_path: str, src: str) -> 
     ds_store = xr.open_zarr(store, consolidated=False)
 
     spatial_indices = ds_store.spatial_location.values.tolist()
-    rollout_steps = len(ds_store.lead_time.data)
+    rollout_steps = int(ds_store.attrs["rollout_steps"])
 
     done = completed_init_indices(store_path, "lv", profile="kafou")
     lo, hi = np.datetime64(start_time), np.datetime64(end_time)
@@ -227,7 +229,7 @@ def run_worker(*, start_time: str, end_time: str, store_path: str, src: str) -> 
 
     elif src == "era5":
         lve = LatentVectorExtractor(
-            source_store="s3://kafou/aurora-era5-samples.zarr",
+            source_store="s3://kafou/aurora-v1p5-era5-samples.zarr",
         )
     else:
         raise ValueError(f"Unknown source: {src}. Must be 'ecmwf' or 'era5'")
@@ -240,11 +242,10 @@ def run_worker(*, start_time: str, end_time: str, store_path: str, src: str) -> 
             lv_ds = lve.rollout_lvs(
                 item=init_time.astype("datetime64[s]").item(),
                 steps=rollout_steps,
+                spatial_indices=spatial_indices,
             )
 
             lv_arr = lv_ds["lv"].values  # (lead_time, spatial_location, feature)
-            if len(spatial_indices) != (4 * 180 * 360):
-                lv_arr = lv_arr[:, spatial_indices, :]
 
             lv_da = xr.DataArray(
                 lv_arr[None, ...],

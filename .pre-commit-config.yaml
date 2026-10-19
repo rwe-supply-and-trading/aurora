@@ -40,5 +40,8 @@ repos:
     rev: 81dd99696c1d642c69c3158fd53b2d6c73245425  # v1.11.0
     hooks:
     - id: mypy
+      # latents/v1p0 and latents/v1p5 hold same-named sibling scripts, which mypy
+      # rejects as duplicate modules; v1p0 is frozen, so only v1p5 is checked.
+      exclude: ^latents/v1p0/
       additional_dependencies:
           - "types-requests"
