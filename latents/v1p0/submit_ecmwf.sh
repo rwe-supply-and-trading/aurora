@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # ECMWF -> plain-zarr migration driver (parallels submit_years.sh for ERA5).
 # Run init ONCE first (see below), then this loop. Re-running is safe:
 # submit-jobs skips batches whose done-marker already exists.
@@ -84,7 +86,7 @@ while [ "$current_epoch" -le "$end_epoch" ]; do
     echo "submitting ${n_times} timestamps @ ${STEP_HOURS}h: ${start_iso} -> ${end_iso}"
     echo "===================================================================="
 
-    python -u channelize.py submit-jobs \
+    python -u "$SCRIPT_DIR/channelize.py" submit-jobs \
         "$start_iso" \
         "$end_iso" \
         --src-repo "$SRC_REPO" \

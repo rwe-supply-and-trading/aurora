@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # YYYYMMDDHHMMSS — first timestamp to include (inclusive)
 START_TS="20160101000000"
 # YYYYMMDDHHMMSS — last timestamp to include (inclusive)
@@ -68,7 +70,7 @@ while [ "$current_epoch" -le "$end_epoch" ]; do
     echo "submitting ${n_times} timestamps @ ${STEP_HOURS}h: ${start_iso} -> ${end_iso}"
     echo "===================================================================="
 
-    python -u channelize.py submit-jobs \
+    python -u "$SCRIPT_DIR/channelize.py" submit-jobs \
         "$start_iso" \
         "$end_iso" \
         --src-repo "$SRC_REPO" \

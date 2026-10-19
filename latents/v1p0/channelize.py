@@ -28,8 +28,10 @@ python -u channelize.py submit-jobs \
 
 import datetime
 import logging
+import os
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import time
@@ -826,6 +828,7 @@ def submit_jobs(
     # not complete last time.
     logger.info(f"[SLURM] submitting up to {len(batches)} jobs (cpus={cpus})")
 
+    script = os.path.abspath(sys.argv[0])
     submitted = 0
     skipped = 0
     for i, batch in enumerate(batches, start=1):
@@ -839,13 +842,12 @@ def submit_jobs(
 
         logger.info(f"  [{i}/{len(batches)}] {start_s} -> {end_s}")
 
-        cmd = [
-            "sbatch",
-            "--ntasks=1",
-            f"--cpus-per-task={cpus}",
-            f"--mem={mem}",
-            f"--job-name={job_prefix}_{start_s}_{end_s}",
-            sys.argv[0],
+        # sbatch copies a script it is handed into the spool directory, which breaks
+        # the sibling imports; run it from its own directory via --wrap instead.
+        worker_cmd = [
+            "python",
+            "-u",
+            script,
             "channelize-worker",
             start_s,
             end_s,
@@ -853,6 +855,16 @@ def submit_jobs(
             f"--src-branch={src_branch}",
             f"--dst-store={dst_store}",
             *([] if token is None else [f"--token={token}"]),
+        ]
+        cmd = [
+            "sbatch",
+            "--ntasks=1",
+            f"--cpus-per-task={cpus}",
+            f"--mem={mem}",
+            f"--chdir={os.path.dirname(script)}",
+            f"--job-name={job_prefix}_{start_s}_{end_s}",
+            "--wrap",
+            shlex.join(worker_cmd),
         ]
 
         res = subprocess.run(cmd, capture_output=True, text=True)
