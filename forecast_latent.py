@@ -201,7 +201,8 @@ def run_worker(*, start_time: str, end_time: str, store_path: str, src: str) -> 
     """
 
     logger.info(
-        f"[WORKER] Running worker for time range: {start_time} to {end_time}, store: {store_path}, source: {src}"
+        f"[WORKER] Running worker for time range: {start_time} to {end_time}, "
+        f"store: {store_path}, source: {src}"
     )
     store = open_s3_zarr_store(location=store_path, profile="kafou")
 

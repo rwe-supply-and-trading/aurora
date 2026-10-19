@@ -1,5 +1,7 @@
 #!/usr/bin/env python
-"""Extract a few timestamps from a remote Zarr store into a small local Zarr store.
+"""Copyright (c) RWE Supply & Trading GmbH. Licensed under the MIT license.
+
+Extract a few timestamps from a remote Zarr store into a small local Zarr store.
 
 Intended for pulling a sample off kafou object storage that is small enough to
 copy to a laptop and open with xarray for validation.

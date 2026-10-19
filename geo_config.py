@@ -1,6 +1,7 @@
 #!/usr/bin/env python
+"""Copyright (c) RWE Supply & Trading GmbH. Licensed under the MIT license.
 
-"""Load sources.json / geos.json and derive latent spatial indices.
+Load sources.json / geos.json and derive latent spatial indices.
 
 Resolved relative to this file, not the CLI's: SLURM stages a submitted batch
 script into /var/spool/slurmd, so __file__ inside channelize.py is the spool

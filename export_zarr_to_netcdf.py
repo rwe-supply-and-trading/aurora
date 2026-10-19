@@ -1,13 +1,18 @@
 #!/usr/bin/env python
-"""
+"""Copyright (c) RWE Supply & Trading GmbH. Licensed under the MIT license.
+
 conda activate aurora
-srun --exclusive --ntasks=1 --mem=0 python -u export_zarr_to_netcdf.py s3://kafou-sailboat/dedk-ecmwf-raw /shared/rwx/data/sailboat/dedk-intraday/data/raw-ecmwf-t1-t8-dedk.nc
+srun --exclusive --ntasks=1 --mem=0 python -u export_zarr_to_netcdf.py \
+    s3://kafou-sailboat/dedk-ecmwf-raw \
+    /shared/rwx/data/sailboat/dedk-intraday/data/raw-ecmwf-t1-t8-dedk.nc
 
-srun --exclusive --ntasks=1 --mem=0 python -u export_zarr_to_netcdf.py s3://kafou-sailboat/dedk-ecmwf /shared/rwx/data/sailboat/dedk-intraday/data/lv-ecmwf-t1-t8-dedk.nc
+srun --exclusive --ntasks=1 --mem=0 python -u export_zarr_to_netcdf.py \
+    s3://kafou-sailboat/dedk-ecmwf \
+    /shared/rwx/data/sailboat/dedk-intraday/data/lv-ecmwf-t1-t8-dedk.nc
 
-
-
-srun --exclusive --ntasks=1 --mem=0 python -u export_zarr_to_netcdf.py s3://kafou-sailboat/dedk-era5 /shared/rwx/data/sailboat/dedk-intraday/data/lv-era5-t1-t8-dedk.nc
+srun --exclusive --ntasks=1 --mem=0 python -u export_zarr_to_netcdf.py \
+    s3://kafou-sailboat/dedk-era5 \
+    /shared/rwx/data/sailboat/dedk-intraday/data/lv-era5-t1-t8-dedk.nc
 """
 
 import logging
