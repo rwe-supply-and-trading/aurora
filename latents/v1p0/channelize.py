@@ -844,8 +844,9 @@ def submit_jobs(
 
         # sbatch copies a script it is handed into the spool directory, which breaks
         # the sibling imports; run it from its own directory via --wrap instead.
+        # sys.executable, not "python": the job's PATH need not have the env activated.
         worker_cmd = [
-            "python",
+            sys.executable,
             "-u",
             script,
             "channelize-worker",
