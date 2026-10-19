@@ -8,12 +8,13 @@ import sys
 from types import ModuleType
 
 import click
+import geo_config
 import numpy as np
 import pandas as pd
 import xarray as xr
 import zarr
-from dataset_io import ensure_time_in_arrays
-from obstore_utils import open_s3_zarr_store
+from obstore_utils import completed_init_indices, open_s3_zarr_store, zarr_store_exists
+from rwxlib.zarr import ensure_time_in_arrays
 
 xr.set_options(keep_attrs=True)
 
@@ -68,15 +69,6 @@ def submit_jobs(*, start_time: str, end_time: str, store_path: str, src: str, mo
         - None
     """
 
-    init_times = np.arange(
-        np.datetime64(start_time),
-        np.datetime64(end_time) + np.timedelta64(6, "h"),
-        np.timedelta64(6, "h"),
-    )
-
-    batch_size = 180
-    batches = [init_times[i : i + batch_size] for i in range(0, len(init_times), batch_size)]
-
     store = open_s3_zarr_store(
         location=store_path,
         profile="kafou",
@@ -97,6 +89,20 @@ def submit_jobs(*, start_time: str, end_time: str, store_path: str, src: str, mo
         time_frequency="6h",
     )
 
+    # Plan against the store's own init_time axis, not a fresh arange: the
+    # worker slices the store, so anything outside it would never complete and
+    # would be resubmitted forever.
+    variable = "lv" if mode == "latent" else "normalized_sample"
+    done = completed_init_indices(store_path, variable, profile="kafou")
+    times = xr.open_zarr(store, consolidated=False, chunks=None).init_time.values
+    lo, hi = np.datetime64(start_time), np.datetime64(end_time)
+    init_times = [t for i, t in enumerate(times) if lo <= t <= hi and i not in done]
+    logger.info(f"{len(init_times)} init_times to run ({len(done)} already complete)")
+
+    batch_size = 180
+    batches = [init_times[i : i + batch_size] for i in range(0, len(init_times), batch_size)]
+
+    script = os.path.abspath(sys.argv[0])
     for batch in batches:
         start = str(batch[0])
         end = str(batch[-1])
@@ -106,9 +112,10 @@ def submit_jobs(*, start_time: str, end_time: str, store_path: str, src: str, mo
             "--ntasks=1",
             "--cpus-per-task=32",
             "--gpus=1",
+            f"--chdir={os.path.dirname(script)}",
             f"--job-name=aurora_{mode}_{start}_{end}",
             "--wrap",
-            f"python {sys.argv[0]} worker {mode} {start} {end} {store_path} {src}",
+            f"python -u {script} worker {mode} {start} {end} {store_path} {src}",
         ]
 
         logger.info(f"Submitting: {cmd}")
@@ -124,22 +131,26 @@ def cli():
 
 
 @cli.command()
-@click.argument("mode", type=click.Choice(["latent", "raw"]))
-@click.argument("location", type=str)
-@click.argument("start")
-@click.argument("end")
-@click.argument("rollout_steps", type=int)
+@click.argument("mode", type=click.Choice(["latent", "raw"]), required=False, default=None)
+@click.argument("location", type=str, required=False, default=None)
+@click.argument("start", required=False, default=None)
+@click.argument("end", required=False, default=None)
+@click.argument("rollout_steps", type=int, required=False, default=None)
+@click.option("--geo", default=None, help="Name from geos.json; fills the arguments above")
 @click.option("--lat-range", nargs=2, type=float, default=None, help="Latitude range (min max)")
 @click.option("--lon-range", nargs=2, type=float, default=None, help="Longitude range (min max)")
+@click.option("--force", is_flag=True, help="DANGER: destroy and rebuild an existing store")
 def init(
     *,
-    mode: str,
-    location: str,
-    start: str,
-    end: str,
-    rollout_steps: int,
+    mode: str | None,
+    location: str | None,
+    start: str | None,
+    end: str | None,
+    rollout_steps: int | None,
+    geo: str | None,
     lat_range: tuple[float, float] | None,
     lon_range: tuple[float, float] | None,
+    force: bool,
 ) -> None:
     """Initialize the Zarr store with coordinates and metadata.
 
@@ -156,6 +167,26 @@ def init(
     Returns:
         - None
     """
+    if geo:
+        g = geo_config.geo(geo)
+        mode = mode or g["mode"]
+        location = location or g["store"]
+        start = start or g["start"].isoformat()
+        end = end or g["end"].isoformat()
+        rollout_steps = rollout_steps or g["rollout_steps"]
+        lat_range = lat_range or g.get("lat_range")
+        lon_range = lon_range or g.get("lon_range")
+    if not (mode and location and start and end and rollout_steps):
+        raise click.UsageError("give --geo NAME, or MODE LOCATION START END ROLLOUT_STEPS")
+
+    # to_zarr(mode="w") deletes the whole group key by key, so re-running init
+    # on a populated store destroys every forecast in it without complaint.
+    if not force and zarr_store_exists(location, profile="kafou"):
+        raise click.ClickException(
+            f"{location} already exists and init would delete it. Re-run with --force to "
+            "destroy and rebuild."
+        )
+
     mod = _get_module(mode)
 
     store = open_s3_zarr_store(
@@ -191,14 +222,68 @@ def worker(*, mode: str, start: str, end: str, store: str, src: str) -> None:
 
 
 @cli.command()
-@click.argument("mode", type=click.Choice(["latent", "raw"]))
-@click.argument("start")
-@click.argument("end")
-@click.argument("store")
-@click.argument("src")
-def submit(*, mode: str, start: str, end: str, store: str, src: str) -> None:
-    """Submit SLURM jobs for the specified time range and mode."""
+@click.argument("mode", type=click.Choice(["latent", "raw"]), required=False, default=None)
+@click.argument("start", required=False, default=None)
+@click.argument("end", required=False, default=None)
+@click.argument("store", required=False, default=None)
+@click.argument("src", required=False, default=None)
+@click.option("--geo", default=None, help="Name from geos.json; fills the arguments above")
+def submit(
+    *,
+    mode: str | None,
+    start: str | None,
+    end: str | None,
+    store: str | None,
+    src: str | None,
+    geo: str | None,
+) -> None:
+    """Submit SLURM jobs for the specified time range and mode.
+
+    Already-complete init_times are skipped, so re-running after a partial
+    failure only resubmits what is missing.
+    """
+    if geo:
+        g = geo_config.geo(geo)
+        mode = mode or g["mode"]
+        start = start or g["start"].isoformat()
+        end = end or g["end"].isoformat()
+        store = store or g["store"]
+        src = src or g["source"]
+    if not (mode and start and end and store and src):
+        raise click.UsageError("give --geo NAME, or MODE START END STORE SRC")
+
     submit_jobs(start_time=start, end_time=end, store_path=store, src=src, mode=mode)
+
+
+@cli.command()
+@click.argument("name")
+def materialize(*, name: str) -> None:
+    """Derive a latent geo's spatial indices and write them into geos.json."""
+    g = geo_config.geo(name)
+    if g["mode"] != "latent":
+        raise click.UsageError(f"{name} is {g['mode']}; indices are latent-only")
+    indices = geo_config.derive_indices(g)
+    geo_config.write_indices(name, indices)
+    click.echo(f"{name}: wrote {indices.size} indices")
+
+
+@cli.command()
+@click.option("--check", is_flag=True, help="Count completed init_times on S3 (slow)")
+def geos(*, check: bool) -> None:
+    """List configured geos, optionally checking what is on S3."""
+    for name in geo_config.load("geos"):
+        g = geo_config.geo(name)
+        status = ""
+        if check and not zarr_store_exists(g["store"], profile="kafou"):
+            status = "  [missing]"
+        elif check:
+            variable = "lv" if g["mode"] == "latent" else "normalized_sample"
+            done = completed_init_indices(g["store"], variable, profile="kafou")
+            status = f"  [{len(done)} complete]"
+        click.echo(
+            f"{name:22s} {g['mode']:6s} {g['source']:5s} "
+            f"{g['start']:%Y-%m-%d}..{g['end']:%Y-%m-%d}  {g['store']}{status}"
+        )
 
 
 if __name__ == "__main__":

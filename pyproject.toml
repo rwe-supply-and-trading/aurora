@@ -44,6 +44,7 @@ dependencies = [
     "xarray",
     "netcdf4",
     "azure-storage-blob",
+    "rwxlib",
 ]
 
 [project.optional-dependencies]

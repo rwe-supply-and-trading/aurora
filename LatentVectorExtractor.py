@@ -102,23 +102,34 @@ class LatentVectorExtractor:
         source_repo: str | None = None,
         client: arraylake.Client | None = None,
         source_branch: str = "main",
+        source_store: str | None = None,
         device: str = "cuda",
     ):
-        if client is None:
-            client = arraylake.Client()
+        # Two source modes:
+        #   - source_store: a plain S3 zarr v3 store (e.g. the channelize.py
+        #     output "s3://kafou/aurora-era5-samples.zarr"). Read directly.
+        #   - source_repo/source_branch: an Arraylake/Icechunk repo (legacy).
+        if source_store is not None:
+            from obstore_utils import open_s3_zarr_store
 
-        print(f"\n[LVE] Opening source repo={source_repo} branch={source_branch}")
-        repo = client.get_repo(source_repo)
-        session = repo.readonly_session(source_branch)
+            print(f"\n[LVE] Opening source S3 zarr store={source_store}")
+            store = open_s3_zarr_store(source_store, profile="kafou")
+        else:
+            if client is None:
+                client = arraylake.Client()
+
+            print(f"\n[LVE] Opening source repo={source_repo} branch={source_branch}")
+            repo = client.get_repo(source_repo)
+            store = repo.readonly_session(source_branch).store
 
         sample_ds = xr.open_zarr(
-            session.store, group="samples", zarr_format=3, consolidated=False, chunks=None
+            store, group="samples", zarr_format=3, consolidated=False, chunks=None
         )
 
         print(sample_ds)
 
         inv_ds = xr.open_zarr(
-            session.store, group="invariant", zarr_format=3, consolidated=False, chunks=None
+            store, group="invariant", zarr_format=3, consolidated=False, chunks=None
         )
 
         self.data_loader = ERA5DataLoaderFOAM(sample_ds=sample_ds, invariant_ds=inv_ds)

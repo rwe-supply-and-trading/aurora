@@ -8,7 +8,7 @@ import xarray as xr
 import zarr
 from forecast_utils import convert_aurora_to_greenwich
 from LatentVectorExtractor import LatentVectorExtractor
-from obstore_utils import open_s3_zarr_store
+from obstore_utils import completed_init_indices, open_s3_zarr_store
 
 logger = logging.getLogger(__name__)
 
@@ -126,13 +126,8 @@ def initialize_dataset(
         },
     )
 
-    # Open existing group (preserves attrs) and add array
-    # zarr.create_array(fill_value=np.nan) does not allocate or write any chunk data at all.
-    # It only writes a small metadata file (zarr.json) with  the array's shape, chunks, dtype,
-    # fill_value, and dimension names. This is an O(1) operation regardless of array size.
-    # When a Zarr reader later encounters an unwritten chunk, it returns the fill_value (NaN
-    # automatically — this is a core Zarr design principle called "virtual fill."
-    # No physical storage is consumed for chunks that have never been written to.
+    # Open existing group (preserves attrs) and add array. create_array only writes
+    # metadata; unwritten chunks read back as fill_value and consume no storage.
     root = zarr.open_group(store, mode="a", zarr_format=3)
     root.create_array(
         name="normalized_sample",
@@ -142,11 +137,6 @@ def initialize_dataset(
         fill_value=np.nan,
         dimension_names=("init_time", "lead_time", "lat", "lon", "feature"),
     )
-
-    # Print dataset for verification
-    logger.info("[INIT] Creating normalized_sample DataArray...")
-    ds = xr.open_zarr(store, consolidated=False)
-    logger.info(ds)
 
     logger.info("[INIT] Initialization complete.")
 
@@ -172,14 +162,16 @@ def run_worker(*, start_time: str, end_time: str, store_path: str, src: str) -> 
     # Get coordinate information from Store
     ds_store = xr.open_zarr(store, consolidated=False)
 
-    logger.info(ds_store)
     target_lat = ds_store.lat.values
     target_lon = ds_store.lon.values
     rollout_steps = len(ds_store.lead_time.data)
-    init_times = ds_store.init_time.sel(init_time=slice(start_time, end_time)).values
 
-    logger.info(f"[WORKER] Store lat: [{target_lat[0]}, {target_lat[-1]}], len={len(target_lat)}")
-    logger.info(f"[WORKER] Store lon: [{target_lon[0]}, {target_lon[-1]}], len={len(target_lon)}")
+    done = completed_init_indices(store_path, "normalized_sample", profile="kafou")
+    lo, hi = np.datetime64(start_time), np.datetime64(end_time)
+    init_times = [
+        t for i, t in enumerate(ds_store.init_time.values) if lo <= t <= hi and i not in done
+    ]
+    logger.info(f"[WORKER] {len(init_times)} init_times to run, {len(done)} already complete")
 
     # Instantiate Extractors
     if src == "ecmwf":
@@ -192,12 +184,8 @@ def run_worker(*, start_time: str, end_time: str, store_path: str, src: str) -> 
         )
 
     elif src == "era5":
-        src_repo = "kafou/aurora-era5-samples"
-        src_branch = "extend-2025"
         lve = LatentVectorExtractor(
-            source_repo=src_repo,
-            source_branch=src_branch,
-            client=arraylake.Client(),
+            source_store="s3://kafou/aurora-era5-samples.zarr",
         )
     else:
         raise ValueError(f"Unknown source: {src}. Must be 'ecmwf' or 'era5'")
@@ -205,43 +193,47 @@ def run_worker(*, start_time: str, end_time: str, store_path: str, src: str) -> 
     for init_time in init_times:
         logger.info(f"Processing: {init_time}")
 
-        lv_ds = lve.rollout(
-            item=init_time.astype("datetime64[s]").item(),
-            steps=rollout_steps,
-        )
-
-        # Convert from Aurora's coordinates to Greenwich-centered
-        lv_ds = convert_aurora_to_greenwich(lv_ds)
-
-        if len(target_lat) < len(lv_ds.lat) or len(target_lon) < len(lv_ds.lon):
-            lv_ds = lv_ds.sel(
-                lat=target_lat,
-                lon=target_lon,
-                method="nearest",
-                tolerance=1e-4,
+        # One unusable init_time must not take the rest of the batch with it.
+        try:
+            lv_ds = lve.rollout(
+                item=init_time.astype("datetime64[s]").item(),
+                steps=rollout_steps,
             )
 
-        lv_arr = lv_ds["normalized_sample"].values  # (lead_time, lat, lon, feature)
+            # Convert from Aurora's coordinates to Greenwich-centered
+            lv_ds = convert_aurora_to_greenwich(lv_ds)
 
-        lv_da = xr.DataArray(
-            lv_arr[None, ...],
-            dims=("init_time", "lead_time", "lat", "lon", "feature"),
-            coords={
-                "init_time": [init_time],
-                "lead_time": ds_store["lead_time"],
-                "lat": ds_store["lat"],
-                "lon": ds_store["lon"],
-                "feature": ds_store["feature"],
-            },
-            name="normalized_sample",
-        )
+            if len(target_lat) < len(lv_ds.lat) or len(target_lon) < len(lv_ds.lon):
+                lv_ds = lv_ds.sel(
+                    lat=target_lat,
+                    lon=target_lon,
+                    method="nearest",
+                    tolerance=1e-4,
+                )
 
-        lv_da.to_zarr(
-            store,
-            zarr_format=3,
-            consolidated=False,
-            mode="r+",
-            region="auto",
-        )
+            lv_arr = lv_ds["normalized_sample"].values  # (lead_time, lat, lon, feature)
+
+            lv_da = xr.DataArray(
+                lv_arr[None, ...],
+                dims=("init_time", "lead_time", "lat", "lon", "feature"),
+                coords={
+                    "init_time": [init_time],
+                    "lead_time": ds_store["lead_time"],
+                    "lat": ds_store["lat"],
+                    "lon": ds_store["lon"],
+                    "feature": ds_store["feature"],
+                },
+                name="normalized_sample",
+            )
+
+            lv_da.to_zarr(
+                store,
+                zarr_format=3,
+                consolidated=False,
+                mode="r+",
+                region="auto",
+            )
+        except Exception:
+            logger.exception(f"[WORKER] {init_time} failed, continuing")
 
     logger.info("[WORKER] Worker complete.")
