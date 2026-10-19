@@ -5,8 +5,8 @@ conda activate aurora
 
 # Initialize the destination zarr v3 store
 python -u channelize.py init \
-    --start-time 2025-01-01T00:00:00 \
-    --end-time 2025-01-31T18:00:00 \
+    2025-01-01T00:00:00 \
+    2025-01-31T18:00:00 \
     --src-repo rwe/era5-0p25-6h-nonprod-ohio \
     --src-branch main \
     --dst-store s3://kafou-data/tutorial-channel.zarr \
@@ -16,11 +16,11 @@ python -u channelize.py init \
 # Submit distributed channelization jobs. Re-running the same command after
 # a partial failure skips batches whose done marker already exists.
 python -u channelize.py submit-jobs \
-    2025-01-01T00:00:00 \
-    2025-01-31T18:00:00 \
+    2026-01-01T00:00:00 \
+    2026-07-01T18:00:00 \
     --src-repo rwe/era5-0p25-6h-nonprod-ohio \
     --src-branch main \
-    --dst-store s3://kafou-data/tutorial-channel.zarr \
+    --dst-store s3://kafou/aurora-era5-samples.zarr \
     --token "$ARRAYLAKE_TOKEN" \
     --times-at-once 120 \
     --cpus 4
@@ -37,13 +37,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 import click
 import fsspec
+import geo_config
 import icechunk
 import kafou_arraylake as arraylake
 import numpy as np
 import xarray as xr
 import zarr
-from dataset_io import ensure_time_in_arrays
 from obstore_utils import create_bucket_if_not_exists, open_s3_zarr_store
+from rwxlib.zarr import ensure_time_in_arrays
 from zarr.core.config import config as zarr_config
 
 logging.basicConfig(
@@ -72,6 +73,15 @@ NAME_MAP = {
     "sfc": {"VAR_2T": "2t", "MSL": "msl", "VAR_10U": "10u", "VAR_10V": "10v"},
     "pl": {"Z": "z", "U": "u", "V": "v", "T": "t", "Q": "q"},
     "inv": {"LSM": "lsm", "Z": "z", "SLT": "slt"},
+}
+
+# ECMWF's ENFO-T0 group stores variables under different short names than ERA5.
+# Maps canonical NAME_MAP keys -> raw ECMWF array names; mirrors the renames in
+# open_src_datasets(). (NAME_MAP values are destination channel names, not the
+# ECMWF source names, so they cannot be reused for indexing the source.)
+ECMWF_VAR_NAMES = {
+    "sfc": {"VAR_2T": "t2m", "MSL": "slp", "VAR_10U": "u10m", "VAR_10V": "v10m"},
+    "pl": {"Z": "z", "U": "u", "V": "v", "T": "t", "Q": "q"},
 }
 
 
@@ -414,60 +424,31 @@ def cli():
     pass
 
 
-@cli.command("channelize-worker")
-@click.argument("start_time", type=click.DateTime())
-@click.argument("end_time", type=click.DateTime())
-@click.option("--src-repo", required=True)
-@click.option("--src-branch", default="main")
-@click.option("--dst-store", required=True, help="S3 URL of destination zarr v3 store")
-@click.option("--token", default=None)
-def channelize_worker(
+def _zarr_dim_names(arr: zarr.Array) -> tuple[str, ...]:
+    """Dimension names for a zarr v3 array (xarray writes these on the array).
+
+    Lets us index/transpose by name instead of hardcoding axis order.
+    """
+    dims = getattr(arr.metadata, "dimension_names", None)
+    if dims:
+        return tuple(dims)
+    attrs = dict(arr.attrs)
+    if "_ARRAY_DIMENSIONS" in attrs:
+        return tuple(attrs["_ARRAY_DIMENSIONS"])
+    raise ValueError(f"zarr array {arr} has no dimension names")
+
+
+def _load_era5_source(
+    src_session: "arraylake.Session",
     start_time: datetime.datetime,
     end_time: datetime.datetime,
-    src_repo: str,
-    src_branch: str,
-    dst_store: str,
-    token: str | None,
-) -> None:
-    logger.info(f"\n{'=' * 80}")
-    logger.info(f"[BATCH] {start_time:%Y-%m-%d} -> {end_time:%Y-%m-%d}")
-    logger.info("=" * 80)
+) -> tuple[dict, dict, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Load ERA5 surface + pressure-level groups as canonical-named arrays.
 
-    # -- Arraylake auth (for source only) --
-    client = arraylake_client(token)
-    if token is None and src_repo.startswith("rwe/"):
-        logger.info("[AUTH] logging in to Arraylake")
-        client.login()
-
-    # -- Destination store (plain zarr v3 over obstore, no sessions) --
-    logger.info(f"[DEST] opening zarr store at {dst_store}")
-    dst_zstore = open_s3_zarr_store(dst_store, profile=S3_PROFILE)
-
-    logger.info("[DEST] reading destination timestamps")
-    ds_store = xr.open_zarr(
-        dst_zstore,
-        zarr_format=3,
-        consolidated=False,
-        group="samples",
-        chunks=None,
-    )
-
-    timestamps = (
-        ds_store["time"].sel(time=slice(start_time, end_time)).values.astype("datetime64[ns]")
-    )
-
-    logger.info(f"  {len(timestamps)} timestamps to process")
-    for t in timestamps:
-        logger.info(f"    {t}")
-
-    # -- Source session (readonly, no dataset metadata needed) --
-    logger.info("[SRC] opening source session")
-    src_session = open_src_session(src_repo=src_repo, src_branch=src_branch, token=token)
-
-    # -- Load data --
-    # Icechunk handles transient network errors internally (retries with
-    # exponential backoff). Permanent errors (missing data) fail immediately.
-    logger.info("[LOAD] loading surface + pressure-level data")
+    ERA5 already stores variables under the canonical VAR_* names, so the
+    NAME_MAP keys index the raw zarr arrays directly. Returns
+    (sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels).
+    """
     sfc_grp = zarr.open_group(src_session.store, path="surface", mode="r")
     pl_grp = zarr.open_group(src_session.store, path="pressure_level", mode="r")
 
@@ -530,14 +511,172 @@ def channelize_worker(
         pl_data = {v: f.result() for v, f in pl_futures.items()}
 
     time_vals = time_ns[start_idx:end_idx]
-
     lat_vals = sfc_grp["latitude"][:]
     lon_vals = sfc_grp["longitude"][:]
+    n_levels = int(pl_grp["level"].shape[0])
+
+    return sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels
+
+
+def _load_ecmwf_source(
+    src_session: "arraylake.Session",
+    start_time: datetime.datetime,
+    end_time: datetime.datetime,
+) -> tuple[dict, dict, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Load the ECMWF ENFO-T0 group as canonical-named arrays.
+
+    ECMWF keeps surface + pressure-level variables in one group under GRIB
+    short names (the NAME_MAP values) with an ``ensemble_member`` axis and
+    ``lat``/``lon``/``pressure_level`` coords. We stay in raw zarr: select the
+    control member, index each array by its raw name, and transpose into the
+    canonical (time, [level,] lat, lon) order the block builder expects. Axis
+    order is resolved from each array's zarr dimension_names, so we don't
+    hardcode where the ensemble/level axes sit. Returns the same tuple as
+    _load_era5_source.
+    """
+    grp = zarr.open_group(src_session.store, path="ENFO-T0", mode="r")
+
+    sfc_items = list(ECMWF_VAR_NAMES["sfc"].items())  # (canonical, raw)
+    pl_items = list(ECMWF_VAR_NAMES["pl"].items())
+
+    # Fail loudly (and helpfully) if the source uses unexpected names.
+    available = set(grp.array_keys())
+    missing = [raw for _, raw in (*sfc_items, *pl_items) if raw not in available]
+    if missing:
+        raise click.ClickException(
+            f"ENFO-T0 is missing expected variables {missing}. "
+            f"Available arrays: {sorted(available)}"
+        )
+
+    # Warm the manifest cache with one scalar read per variable (rank-agnostic).
+    logger.info("[MANIFEST] warming manifest cache...")
+    t0 = time.perf_counter()
+    for _, raw in (*sfc_items, *pl_items):
+        _ = grp[raw][(0,) * grp[raw].ndim]
+    logger.info(f"[MANIFEST] cache warm in {time.perf_counter() - t0:.1f}s")
+
+    time_ns = decode_zarr_time(grp)
+    start_ns = np.datetime64(start_time).astype("datetime64[ns]")
+    end_ns = np.datetime64(end_time).astype("datetime64[ns]")
+    start_idx = int(np.searchsorted(time_ns, start_ns))
+    end_idx = int(np.searchsorted(time_ns, end_ns, side="right"))
+
+    if start_idx >= end_idx:
+        raise click.ClickException(
+            f"No timestamps in [{start_time}, {end_time}]. "
+            f"Source range: [{time_ns[0]}, {time_ns[-1]}]"
+        )
+    logger.info(f"  time slice: [{start_idx}:{end_idx}] ({end_idx - start_idx} steps)")
+
+    # The block builder lays out pressure-level channels in ascending-level
+    # order, so sort levels here (ECMWF source order is not guaranteed).
+    levels = grp["pressure_level"][:]
+    level_order = np.argsort(levels)
+    n_levels = int(levels.shape[0])
+
+    def _load(raw: str, kind: str) -> np.ndarray:
+        arr = grp[raw]
+        dims = _zarr_dim_names(arr)
+        # Per-axis index: control member, time window, everything else whole.
+        index = tuple(
+            0
+            if d == "ensemble_member"
+            else slice(start_idx, end_idx)
+            if d == "time"
+            else slice(None)
+            for d in dims
+        )
+        data = arr[index]
+        kept = [d for d in dims if d != "ensemble_member"]
+        lead = ["time"] if kind == "sfc" else ["time", "pressure_level"]
+        target = lead + [d for d in kept if d not in lead]
+        data = np.transpose(data, [kept.index(d) for d in target])
+        if kind == "pl":
+            data = data[:, level_order, :, :]
+        return data
+
+    with ThreadPoolExecutor(max_workers=len(sfc_items) + len(pl_items)) as executor:
+        sfc_futures = {c: executor.submit(_load, raw, "sfc") for c, raw in sfc_items}
+        pl_futures = {c: executor.submit(_load, raw, "pl") for c, raw in pl_items}
+        sfc_data = {c: f.result() for c, f in sfc_futures.items()}
+        pl_data = {c: f.result() for c, f in pl_futures.items()}
+
+    time_vals = time_ns[start_idx:end_idx]
+    lat_vals = grp["lat"][:]
+    lon_vals = grp["lon"][:]
+
+    return sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels
+
+
+@cli.command("channelize-worker")
+@click.argument("start_time", type=click.DateTime())
+@click.argument("end_time", type=click.DateTime())
+@click.option("--src-repo", required=True)
+@click.option("--src-branch", default="main")
+@click.option("--dst-store", required=True, help="S3 URL of destination zarr v3 store")
+@click.option("--token", default=None)
+def channelize_worker(
+    start_time: datetime.datetime,
+    end_time: datetime.datetime,
+    src_repo: str,
+    src_branch: str,
+    dst_store: str,
+    token: str | None,
+) -> None:
+    logger.info(f"\n{'=' * 80}")
+    logger.info(f"[BATCH] {start_time:%Y-%m-%d} -> {end_time:%Y-%m-%d}")
+    logger.info("=" * 80)
+
+    # -- Arraylake auth (for source only) --
+    client = arraylake_client(token)
+    if token is None and src_repo.startswith("rwe/"):
+        logger.info("[AUTH] logging in to Arraylake")
+        client.login()
+
+    # -- Destination store (plain zarr v3 over obstore, no sessions) --
+    logger.info(f"[DEST] opening zarr store at {dst_store}")
+    dst_zstore = open_s3_zarr_store(dst_store, profile=S3_PROFILE)
+
+    logger.info("[DEST] reading destination timestamps")
+    ds_store = xr.open_zarr(
+        dst_zstore,
+        zarr_format=3,
+        consolidated=False,
+        group="samples",
+        chunks=None,
+    )
+
+    timestamps = (
+        ds_store["time"].sel(time=slice(start_time, end_time)).values.astype("datetime64[ns]")
+    )
+
+    logger.info(f"  {len(timestamps)} timestamps to process")
+    for t in timestamps:
+        logger.info(f"    {t}")
+
+    # -- Source session (readonly, no dataset metadata needed) --
+    logger.info("[SRC] opening source session")
+    src_session = open_src_session(src_repo=src_repo, src_branch=src_branch, token=token)
+
+    # -- Load data --
+    # Icechunk handles transient network errors internally (retries with
+    # exponential backoff). Permanent errors (missing data) fail immediately.
+    # ERA5 and ECMWF have different group layouts / variable names; both
+    # loaders return canonical-named arrays so the block builder is identical.
+    logger.info("[LOAD] loading surface + pressure-level data")
+
+    if "ecmwf" in src_repo.lower():
+        sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels = _load_ecmwf_source(
+            src_session, start_time, end_time
+        )
+    else:
+        sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels = _load_era5_source(
+            src_session, start_time, end_time
+        )
 
     # -- Build channelized block --
     logger.info("[BUILD] stacking channels")
 
-    n_levels = int(pl_grp["level"].shape[0])
     in_locs, _ = get_variable_locations(n_levels)
 
     first_sfc = next(iter(sfc_data.values()))
@@ -595,23 +734,25 @@ def channelize_worker(
 
 
 @cli.command("submit-jobs")
-@click.argument("start_time", type=click.DateTime())
-@click.argument("end_time", type=click.DateTime())
-@click.option("--src-repo", required=True)
-@click.option("--src-branch", default="main")
-@click.option("--dst-store", required=True, help="S3 URL of destination zarr v3 store")
+@click.argument("start_time", type=click.DateTime(), required=False, default=None)
+@click.argument("end_time", type=click.DateTime(), required=False, default=None)
+@click.option("--source", default=None, help="Name from sources.json; fills the options below")
+@click.option("--src-repo", default=None)
+@click.option("--src-branch", default=None)
+@click.option("--dst-store", default=None, help="S3 URL of destination zarr v3 store")
 @click.option("--token", default=None)
-@click.option("--times-at-once", type=int, default=56)
-@click.option("--cpus", type=int, default=16)
+@click.option("--times-at-once", type=int, default=None)
+@click.option("--cpus", type=int, default=None)
 def submit_jobs(
-    start_time: datetime.datetime,
-    end_time: datetime.datetime,
-    src_repo: str,
-    src_branch: str,
-    dst_store: str,
+    start_time: datetime.datetime | None,
+    end_time: datetime.datetime | None,
+    source: str | None,
+    src_repo: str | None,
+    src_branch: str | None,
+    dst_store: str | None,
     token: str | None,
-    times_at_once: int,
-    cpus: int,
+    times_at_once: int | None,
+    cpus: int | None,
 ) -> None:
     """Distributed channelization against a plain zarr v3 store.
 
@@ -619,7 +760,26 @@ def submit_jobs(
     region="auto", then writes a per-batch done marker. The coordinator
     extends the time axis once up front (single-writer), submits sbatch
     jobs, waits for the queue to drain, and updates store metadata.
+
+    Pass --source NAME to take the repo, branch, destination store, time range
+    and job sizing from sources.json. Any option given explicitly wins.
     """
+    mem = "220G"
+    if source:
+        cfg = geo_config.source(source)
+        start_time = start_time or cfg["start"]
+        end_time = end_time or cfg["end"]
+        src_repo = src_repo or cfg["src_repo"]
+        src_branch = src_branch or cfg.get("src_branch")
+        dst_store = dst_store or cfg["store"]
+        times_at_once = times_at_once or cfg.get("times_at_once")
+        cpus = cpus or cfg.get("cpus")
+        mem = cfg.get("mem", mem)
+    if not (start_time and end_time and src_repo and dst_store):
+        raise click.UsageError("give --source NAME, or START_TIME END_TIME --src-repo --dst-store")
+    src_branch = src_branch or "main"
+    times_at_once = times_at_once or 56
+    cpus = cpus or 16
 
     logger.info(f"\n{'=' * 80}")
     logger.info(f"[SUBMIT] {start_time:%Y-%m-%d %H:%M} -> {end_time:%Y-%m-%d %H:%M}")
@@ -683,7 +843,7 @@ def submit_jobs(
             "sbatch",
             "--ntasks=1",
             f"--cpus-per-task={cpus}",
-            "--mem=220G",
+            f"--mem={mem}",
             f"--job-name={job_prefix}_{start_s}_{end_s}",
             sys.argv[0],
             "channelize-worker",
@@ -727,11 +887,12 @@ def submit_jobs(
 
 
 @cli.command("init")
-@click.option("--start-time", type=click.DateTime(), default=None)
-@click.option("--end-time", type=click.DateTime(), default=None)
-@click.option("--src-repo", default="rwe/era5-0p25-6h-nonprod-ohio")
-@click.option("--src-branch", default="main")
-@click.option("--dst-store", required=True, help="S3 URL of destination zarr v3 store")
+@click.argument("start_time", type=click.DateTime(), required=False, default=None)
+@click.argument("end_time", type=click.DateTime(), required=False, default=None)
+@click.option("--source", default=None, help="Name from sources.json; fills the options below")
+@click.option("--src-repo", default=None)
+@click.option("--src-branch", default=None)
+@click.option("--dst-store", default=None, help="S3 URL of destination zarr v3 store")
 @click.option("--token", default=None)
 @click.option(
     "--force-init",
@@ -741,13 +902,26 @@ def submit_jobs(
 def init(
     start_time: datetime.datetime | None,
     end_time: datetime.datetime | None,
-    src_repo: str,
-    src_branch: str,
-    dst_store: str,
+    source: str | None,
+    src_repo: str | None,
+    src_branch: str | None,
+    dst_store: str | None,
     token: str | None,
     force_init: bool = False,
 ) -> None:
     """Initialize a plain zarr v3 destination store with the channelized schema."""
+    if source:
+        cfg = geo_config.source(source)
+        start_time = start_time or cfg["start"]
+        end_time = end_time or cfg["end"]
+        src_repo = src_repo or cfg["src_repo"]
+        src_branch = src_branch or cfg.get("src_branch")
+        dst_store = dst_store or cfg["store"]
+    if not dst_store:
+        raise click.UsageError("give --source NAME or --dst-store")
+    src_repo = src_repo or "rwe/era5-0p25-6h-nonprod-ohio"
+    src_branch = src_branch or "main"
+
     client = arraylake_client(token)
     if token is None and src_repo.startswith("rwe/"):
         client.login()
