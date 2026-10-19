@@ -4,9 +4,11 @@ Utilities for working with Zarr data using the obstore backend.
 """
 
 import logging
+import math
 from typing import Any
 
 import boto3
+import zarr
 from botocore.exceptions import ClientError
 from obstore.auth.boto3 import Boto3CredentialProvider
 from obstore.store import S3Store
@@ -100,3 +102,49 @@ def open_s3_zarr_store(
         **s3store_extra_args,
     )
     return ObjectStore(store, read_only=read_only)
+
+
+def zarr_store_exists(location: str, *, profile: str | None = None) -> bool:
+    """Whether a zarr store already exists at ``location``.
+
+    Probes both the v3 and v2 group markers and re-raises anything that is not
+    a 404, so a transient error is never misread as "missing" -- which would
+    let a caller overwrite a populated store.
+    """
+    bucket, _, prefix = location.removeprefix("s3://").rstrip("/").partition("/")
+    s3 = boto3.Session(**({"profile_name": profile} if profile else {})).client("s3")
+    for marker in ("zarr.json", ".zgroup"):
+        try:
+            s3.head_object(Bucket=bucket, Key=f"{prefix}/{marker}" if prefix else marker)
+            return True
+        except ClientError as err:
+            if err.response.get("Error", {}).get("Code") not in {"404", "NoSuchKey"}:
+                raise
+    return False
+
+
+def completed_init_indices(location: str, variable: str, *, profile: str | None = None) -> set[int]:
+    """init_time indices of ``variable`` whose chunks are all present.
+
+    Derived from the data rather than from marker files, so it cannot drift.
+    One init_time is several non-atomic chunk PUTs, so half-written ones are
+    real and must not count as done. Caveat: zarr never writes an all-fill-value
+    chunk, so a genuinely all-NaN slice reads as incomplete.
+    """
+    array = zarr.open_array(
+        open_s3_zarr_store(location, profile=profile, read_only=True), path=variable, mode="r"
+    )
+    per_init = math.prod(
+        math.ceil(s / c) for s, c in zip(array.shape[1:], array.chunks[1:], strict=True)
+    )
+    bucket, _, prefix = location.removeprefix("s3://").rstrip("/").partition("/")
+    chunk_prefix = f"{prefix}/{variable}/c/" if prefix else f"{variable}/c/"
+
+    s3 = boto3.Session(**({"profile_name": profile} if profile else {})).client("s3")
+    counts: dict[int, int] = {}
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=chunk_prefix):
+        for obj in page.get("Contents", []):
+            head = obj["Key"][len(chunk_prefix) :].split("/", 1)[0]
+            if head.isdigit():
+                counts[int(head)] = counts.get(int(head), 0) + 1
+    return {i for i, n in counts.items() if n >= per_init}

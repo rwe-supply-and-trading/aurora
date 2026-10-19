@@ -72,7 +72,8 @@ def get_spatial_indices_from_bounds(
     (lev, lat, lon) ordering:
         spatial_location = lev * (n_lat * n_lon) + lat * n_lon + lon
 
-    THEY WILL NOT BE MONOTONICALLY INCREASING.
+    Sorted ascending. Only matters for a box crossing 0 or 180 degrees, where
+    the lon-value ordering below would otherwise interleave the two hemispheres.
     """
 
     lat_min, lat_max = lat_range
@@ -108,11 +109,11 @@ def get_spatial_indices_from_bounds(
 
     # Build flat spatial_location indices
     # lev-major, then lat, then lon
-    spatial_indices = np.concatenate(
-        [lev * n_lat * n_lon + lat * n_lon + lon_idx for lev in range(n_lev) for lat in lat_idx]
-    ).astype(np.int64)
-
-    spatial_indices = spatial_indices.astype(np.int64)
+    spatial_indices = np.sort(
+        np.concatenate(
+            [lev * n_lat * n_lon + lat * n_lon + lon_idx for lev in range(n_lev) for lat in lat_idx]
+        ).astype(np.int64)
+    )
 
     if expected_spatial is not None:
         expected_spatial = expected_spatial.astype(np.int64)
