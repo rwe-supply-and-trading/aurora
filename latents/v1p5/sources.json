@@ -5,9 +5,9 @@
     "src_branch": "main",
     "store": "s3://kafou/aurora-v1p5-era5-samples.zarr",
     "profile": "kafou",
-    "start": "2025-01-05T18:00:00",
-    "end": "2025-01-12T18:00:00",
-    "times_at_once": 730,
+    "start": "2015-12-31T18:00:00",
+    "end": "2026-10-10T18:00:00",
+    "times_at_once": 120,
     "cpus": 4,
     "mem": "220G"
   }
