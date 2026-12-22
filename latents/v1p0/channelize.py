@@ -444,15 +444,36 @@ def _load_era5_source(
     src_session: "arraylake.Session",
     start_time: datetime.datetime,
     end_time: datetime.datetime,
+    levels: np.ndarray,
 ) -> tuple[dict, dict, np.ndarray, np.ndarray, np.ndarray, int]:
     """Load ERA5 surface + pressure-level groups as canonical-named arrays.
 
     ERA5 already stores variables under the canonical VAR_* names, so the
-    NAME_MAP keys index the raw zarr arrays directly. Returns
-    (sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels).
+    NAME_MAP keys index the raw zarr arrays directly.
+
+    Args:
+        src_session: Readonly Arraylake session on the ERA5 source repo.
+        start_time: First timestamp to load (inclusive).
+        end_time: Last timestamp to load (inclusive).
+        levels: Pressure levels (hPa) to load, in destination order.
+
+    Returns:
+        (sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels).
+
+    Raises:
+        click.ClickException: If a requested level is absent from the source.
     """
     sfc_grp = zarr.open_group(src_session.store, path="surface", mode="r")
     pl_grp = zarr.open_group(src_session.store, path="pressure_level", mode="r")
+
+    # Select levels by value: the source may carry levels the destination lacks.
+    src_levels = np.asarray(pl_grp["level"][:], dtype="float64")
+    wanted = np.asarray(levels, dtype="float64")
+    missing = wanted[~np.isin(wanted, src_levels)]
+    if missing.size:
+        raise click.ClickException(f"Source lacks pressure levels {missing.tolist()}")
+    level_idx = np.array([int(np.flatnonzero(src_levels == lv)[0]) for lv in wanted])
+    logger.info(f"  source levels {src_levels.tolist()} -> using {wanted.tolist()}")
 
     # Force manifest fetch for all variables we'll use by reading a single
     # scalar value from each. This warms the manifest cache and lets us time
@@ -504,18 +525,21 @@ def _load_era5_source(
     def _load(grp: zarr.Group, var: str) -> np.ndarray:
         return grp[var][t_slice_aligned][trim_start:trim_end]
 
+    def _load_pl(var: str) -> np.ndarray:
+        return pl_grp[var].oindex[t_slice_aligned, level_idx][trim_start:trim_end]
+
     sfc_vars = list(NAME_MAP["sfc"])
     pl_vars = list(NAME_MAP["pl"])
     with ThreadPoolExecutor(max_workers=len(sfc_vars) + len(pl_vars)) as executor:
         sfc_futures = {v: executor.submit(_load, sfc_grp, v) for v in sfc_vars}
-        pl_futures = {v: executor.submit(_load, pl_grp, v) for v in pl_vars}
+        pl_futures = {v: executor.submit(_load_pl, v) for v in pl_vars}
         sfc_data = {v: f.result() for v, f in sfc_futures.items()}
         pl_data = {v: f.result() for v, f in pl_futures.items()}
 
     time_vals = time_ns[start_idx:end_idx]
     lat_vals = sfc_grp["latitude"][:]
     lon_vals = sfc_grp["longitude"][:]
-    n_levels = int(pl_grp["level"].shape[0])
+    n_levels = len(level_idx)
 
     return sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels
 
@@ -673,7 +697,7 @@ def channelize_worker(
         )
     else:
         sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels = _load_era5_source(
-            src_session, start_time, end_time
+            src_session, start_time, end_time, levels=ds_store["atmos_levels"].values
         )
 
     # -- Build channelized block --

@@ -3,6 +3,7 @@
 
 import logging
 import os
+import shlex
 import subprocess
 import sys
 from types import ModuleType
@@ -115,7 +116,8 @@ def submit_jobs(*, start_time: str, end_time: str, store_path: str, src: str, mo
             f"--chdir={os.path.dirname(script)}",
             f"--job-name=aurora_{mode}_{start}_{end}",
             "--wrap",
-            f"python -u {script} worker {mode} {start} {end} {store_path} {src}",
+            # sys.executable, not "python": the job's PATH need not have the env activated.
+            shlex.join([sys.executable, "-u", script, "worker", mode, start, end, store_path, src]),
         ]
 
         logger.info(f"Submitting: {cmd}")
