@@ -37,9 +37,9 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import catalog
 import click
 import fsspec
-import geo_config
 import icechunk
 import kafou_arraylake as arraylake
 import numpy as np
@@ -98,13 +98,35 @@ NAME_MAP = {
 }
 
 # ECMWF's ENFO-T0 group stores variables under different short names than ERA5.
-# Maps canonical NAME_MAP keys -> raw ECMWF array names; mirrors the renames in
-# open_src_datasets(). (NAME_MAP values are destination channel names, not the
-# ECMWF source names, so they cannot be reused for indexing the source.)
+# Maps canonical NAME_MAP keys -> raw ECMWF array names. (NAME_MAP values are
+# destination channel names, not the ECMWF source names, so they cannot be
+# reused for indexing the source.)
 ECMWF_VAR_NAMES = {
-    "sfc": {"VAR_2T": "t2m", "MSL": "slp", "VAR_10U": "u10m", "VAR_10V": "v10m"},
+    "sfc": {
+        "VAR_2T": "t2m",
+        "MSL": "slp",
+        "VAR_10U": "u10m",
+        "VAR_10V": "v10m",
+        "VAR_2D": "d2m",
+        "TCWV": "tcwv",
+        "TCC": "tcc",
+        "VAR_100U": "u100m",
+        "VAR_100V": "v100m",
+        "VAR_SP": "ps",
+        "LCC": "lcc",
+        "MCC": "mcc",
+        "HCC": "hcc",
+        "SKT": "skt",
+        "STL1": "stl1",
+        "SWVL1": "swvl1",
+        "CI": "siconc",
+        "SD": "sd",
+    },
     "pl": {"Z": "z", "U": "u", "V": "v", "T": "t", "Q": "q"},
 }
+
+# Aurora's pressure levels (hPa), ascending. Sources may carry extra levels (ERA5 1/5/10, ECMWF 10).
+AURORA_LEVELS = np.array([50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000])
 
 
 # --------#
@@ -298,8 +320,11 @@ def init_store(
     )
     lat_coord, lon_coord = sfc_ds.latitude, sfc_ds.longitude
 
-    n_levels = int(pl_ds.level.size)
-    levels = pl_ds.level.values.astype("int32")
+    missing = np.setdiff1d(AURORA_LEVELS, pl_ds.level.values)
+    if missing.size:
+        raise click.ClickException(f"Source lacks pressure levels {missing.tolist()}")
+    levels = AURORA_LEVELS.astype("int32")
+    n_levels = len(levels)
     _, out_var_locs = get_variable_locations(n_levels)
 
     n_channels = len(NAME_MAP["sfc"]) + len(NAME_MAP["pl"]) * n_levels
@@ -464,15 +489,36 @@ def _load_era5_source(
     src_session: "arraylake.Session",
     start_time: datetime.datetime,
     end_time: datetime.datetime,
+    levels: np.ndarray,
 ) -> tuple[dict, dict, np.ndarray, np.ndarray, np.ndarray, int]:
     """Load ERA5 surface + pressure-level groups as canonical-named arrays.
 
     ERA5 already stores variables under the canonical VAR_* names, so the
-    NAME_MAP keys index the raw zarr arrays directly. Returns
-    (sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels).
+    NAME_MAP keys index the raw zarr arrays directly.
+
+    Args:
+        src_session: Readonly Arraylake session on the ERA5 source repo.
+        start_time: First timestamp to load (inclusive).
+        end_time: Last timestamp to load (inclusive).
+        levels: Pressure levels (hPa) to load, in destination order.
+
+    Returns:
+        (sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels).
+
+    Raises:
+        click.ClickException: If a requested level is absent from the source.
     """
     sfc_grp = zarr.open_group(src_session.store, path="surface", mode="r")
     pl_grp = zarr.open_group(src_session.store, path="pressure_level", mode="r")
+
+    # Select levels by value: the source may carry levels the destination lacks.
+    src_levels = np.asarray(pl_grp["level"][:], dtype="float64")
+    wanted = np.asarray(levels, dtype="float64")
+    missing = wanted[~np.isin(wanted, src_levels)]
+    if missing.size:
+        raise click.ClickException(f"Source lacks pressure levels {missing.tolist()}")
+    level_idx = np.array([int(np.flatnonzero(src_levels == lv)[0]) for lv in wanted])
+    logger.info(f"  source levels {src_levels.tolist()} -> using {wanted.tolist()}")
 
     # Force manifest fetch for all variables we'll use by reading a single
     # scalar value from each. This warms the manifest cache and lets us time
@@ -524,18 +570,21 @@ def _load_era5_source(
     def _load(grp: zarr.Group, var: str) -> np.ndarray:
         return grp[var][t_slice_aligned][trim_start:trim_end]
 
+    def _load_pl(var: str) -> np.ndarray:
+        return pl_grp[var].oindex[t_slice_aligned, level_idx][trim_start:trim_end]
+
     sfc_vars = list(NAME_MAP["sfc"])
     pl_vars = list(NAME_MAP["pl"])
     with ThreadPoolExecutor(max_workers=len(sfc_vars) + len(pl_vars)) as executor:
         sfc_futures = {v: executor.submit(_load, sfc_grp, v) for v in sfc_vars}
-        pl_futures = {v: executor.submit(_load, pl_grp, v) for v in pl_vars}
+        pl_futures = {v: executor.submit(_load_pl, v) for v in pl_vars}
         sfc_data = {v: f.result() for v, f in sfc_futures.items()}
         pl_data = {v: f.result() for v, f in pl_futures.items()}
 
     time_vals = time_ns[start_idx:end_idx]
     lat_vals = sfc_grp["latitude"][:]
     lon_vals = sfc_grp["longitude"][:]
-    n_levels = int(pl_grp["level"].shape[0])
+    n_levels = len(level_idx)
 
     return sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels
 
@@ -544,17 +593,21 @@ def _load_ecmwf_source(
     src_session: "arraylake.Session",
     start_time: datetime.datetime,
     end_time: datetime.datetime,
+    levels: np.ndarray,
 ) -> tuple[dict, dict, np.ndarray, np.ndarray, np.ndarray, int]:
-    """Load the ECMWF ENFO-T0 group as canonical-named arrays.
+    """Load the ECMWF ENFO-T0 control member as canonical-named arrays.
 
-    ECMWF keeps surface + pressure-level variables in one group under GRIB
-    short names (the NAME_MAP values) with an ``ensemble_member`` axis and
-    ``lat``/``lon``/``pressure_level`` coords. We stay in raw zarr: select the
-    control member, index each array by its raw name, and transpose into the
-    canonical (time, [level,] lat, lon) order the block builder expects. Axis
-    order is resolved from each array's zarr dimension_names, so we don't
-    hardcode where the ensemble/level axes sit. Returns the same tuple as
-    _load_era5_source.
+    Args:
+        src_session: Readonly Arraylake session on the ECMWF source repo.
+        start_time: First timestamp to load (inclusive).
+        end_time: Last timestamp to load (inclusive).
+        levels: Pressure levels (hPa) to load, in destination order.
+
+    Returns:
+        (sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels).
+
+    Raises:
+        click.ClickException: If a variable, level or time window is absent from the source.
     """
     grp = zarr.open_group(src_session.store, path="ENFO-T0", mode="r")
 
@@ -590,11 +643,15 @@ def _load_ecmwf_source(
         )
     logger.info(f"  time slice: [{start_idx}:{end_idx}] ({end_idx - start_idx} steps)")
 
-    # The block builder lays out pressure-level channels in ascending-level
-    # order, so sort levels here (ECMWF source order is not guaranteed).
-    levels = grp["pressure_level"][:]
-    level_order = np.argsort(levels)
-    n_levels = int(levels.shape[0])
+    # Select levels by value: the source is unsorted and carries levels the destination lacks.
+    src_levels = np.asarray(grp["pressure_level"][:], dtype="float64")
+    wanted = np.asarray(levels, dtype="float64")
+    missing_levels = wanted[~np.isin(wanted, src_levels)]
+    if missing_levels.size:
+        raise click.ClickException(f"Source lacks pressure levels {missing_levels.tolist()}")
+    level_idx = np.array([int(np.flatnonzero(src_levels == lv)[0]) for lv in wanted])
+    logger.info(f"  source levels {src_levels.tolist()} -> using {wanted.tolist()}")
+    n_levels = len(level_idx)
 
     def _load(raw: str, kind: str) -> np.ndarray:
         arr = grp[raw]
@@ -614,7 +671,7 @@ def _load_ecmwf_source(
         target = lead + [d for d in kept if d not in lead]
         data = np.transpose(data, [kept.index(d) for d in target])
         if kind == "pl":
-            data = data[:, level_order, :, :]
+            data = data[:, level_idx, :, :]
         return data
 
     with ThreadPoolExecutor(max_workers=len(sfc_items) + len(pl_items)) as executor:
@@ -689,11 +746,11 @@ def channelize_worker(
 
     if "ecmwf" in src_repo.lower():
         sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels = _load_ecmwf_source(
-            src_session, start_time, end_time
+            src_session, start_time, end_time, levels=ds_store["atmos_levels"].values
         )
     else:
         sfc_data, pl_data, time_vals, lat_vals, lon_vals, n_levels = _load_era5_source(
-            src_session, start_time, end_time
+            src_session, start_time, end_time, levels=ds_store["atmos_levels"].values
         )
 
     # -- Build channelized block --
@@ -711,8 +768,7 @@ def channelize_worker(
         block[:, cidx, :, :] = sfc_data[v]
 
     for v, (cidx, size) in in_locs["pl"].items():
-        # pl_data[v] shape: (T, n_levels, Y, X) — level dim already in source order.
-        # Verified above that source levels are sorted ascending.
+        # pl_data[v] shape: (T, n_levels, Y, X), levels already in destination order.
         block[:, cidx : cidx + size, :, :] = pl_data[v]
 
     logger.info(f"  block shape: ({T}, {n_channels}, {Y}, {X})")
@@ -758,7 +814,11 @@ def channelize_worker(
 @cli.command("submit-jobs")
 @click.argument("start_time", type=click.DateTime(), required=False, default=None)
 @click.argument("end_time", type=click.DateTime(), required=False, default=None)
-@click.option("--source", default=None, help="Name from sources.json; fills the options below")
+@click.option(
+    "--source",
+    default=None,
+    help="v1p5 source name from latents/catalog.toml, e.g. era5_v1p5; fills the options below",
+)
 @click.option("--src-repo", default=None)
 @click.option("--src-branch", default=None)
 @click.option("--dst-store", default=None, help="S3 URL of destination zarr v3 store")
@@ -784,11 +844,11 @@ def submit_jobs(
     jobs, waits for the queue to drain, and updates store metadata.
 
     Pass --source NAME to take the repo, branch, destination store, time range
-    and job sizing from sources.json. Any option given explicitly wins.
+    and job sizing from latents/catalog.toml. Any option given explicitly wins.
     """
     mem = "220G"
     if source:
-        cfg = geo_config.source(source)
+        cfg = catalog.source(source)
         start_time = start_time or cfg["start"]
         end_time = end_time or cfg["end"]
         src_repo = src_repo or cfg["src_repo"]
@@ -922,7 +982,11 @@ def submit_jobs(
 @cli.command("init")
 @click.argument("start_time", type=click.DateTime(), required=False, default=None)
 @click.argument("end_time", type=click.DateTime(), required=False, default=None)
-@click.option("--source", default=None, help="Name from sources.json; fills the options below")
+@click.option(
+    "--source",
+    default=None,
+    help="v1p5 source name from latents/catalog.toml, e.g. era5_v1p5; fills the options below",
+)
 @click.option("--src-repo", default=None)
 @click.option("--src-branch", default=None)
 @click.option("--dst-store", default=None, help="S3 URL of destination zarr v3 store")
@@ -944,7 +1008,7 @@ def init(
 ) -> None:
     """Initialize a plain zarr v3 destination store with the channelized schema."""
     if source:
-        cfg = geo_config.source(source)
+        cfg = catalog.source(source)
         start_time = start_time or cfg["start"]
         end_time = end_time or cfg["end"]
         src_repo = src_repo or cfg["src_repo"]

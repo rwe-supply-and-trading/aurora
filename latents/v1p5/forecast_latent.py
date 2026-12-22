@@ -224,7 +224,7 @@ def run_worker(*, start_time: str, end_time: str, store_path: str, src: str) -> 
     # Instantiate LV Extractors
     if src == "ecmwf":
         lve = LatentVectorExtractor(
-            source_store="s3://kafou/aurora-ecmwf-samples.zarr",
+            source_store="s3://kafou/aurora-v1p5-ecmwf-samples.zarr",
         )
 
     elif src == "era5":

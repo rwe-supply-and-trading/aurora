@@ -1,0 +1,673 @@
+# Catalog of Aurora latent stores and the channelized input stores they are built from.
+#
+# One entry per store, whoever made it. For the v1p5 pipeline this file is also the run config:
+# latents/v1p5/forecast_cli.py --geo and channelize.py --source read their entries from here.
+#
+# Live facts (inits written, actual first/last init, size) come from S3 via
+# `python latents/v1p5/catalog.py status`, never from this file. After editing, run
+# `python latents/v1p5/catalog.py render` to refresh the table in latents/README.md.
+#
+# ---- Sources: [sources.<name>] -------------------------------------------------------------
+#   pipeline       "v1p0" | "v1p5"
+#   kind           "era5" | "ecmwf"
+#   src_repo, src_branch   Arraylake repo the channelizer reads
+#   store, profile         channelized zarr on S3
+#   start, end     planned time range. v1p5: channelize.py submit-jobs runs to `end`
+#   times_at_once, cpus, mem   SLURM job sizing
+#   notes          (optional)
+#
+# ---- Stores: [stores.<name>] ---------------------------------------------------------------
+# Every store:
+#   project        sailboat project it serves
+#   pipeline       "v1p5" | "v1p0" (this repo) | "pmf" | "aifs" | "unknown"
+#   state          planned | building | partial | complete | operational | test | empty | deprecated
+#   model          model and checkpoint
+#   ic             initial conditions
+#   layout         "init"           lv(init_time, lead_time, spatial_location, feature)
+#                  "init_member"    lv(init_time, member, lead_time, spatial_location, feature)
+#                  "sample"         lv(sample, lead_time, spatial_location, feature), init_time/member as coords
+#                  "per_init_zarr"  one zarr per init at {store}/{YYYYMMDDHH}/lv.zarr
+#   store, profile S3 URL and AWS profile ("kafou" = on-prem endpoint)
+#   superseded_by  (optional) the verified store that replaces this one
+#   copies         (optional) other places it lives: [{ url = "...", profile = "..." }]
+#   notes          (optional)
+#
+# v1p5 stores also give the run config, and nothing derivable from it:
+#   source         [sources.*] key
+#   start, end     PLANNED init range; forecast_cli.py submit runs to `end`
+#   rollout_steps  6-hour Aurora steps
+#   lat_range, lon_range   bounding box in degrees (lon -180..180)
+#   Derived, not written: inits at 00/06/12/18 UTC, hourly leads 1..6*rollout_steps,
+#   spatial locations from the bounding box.
+#
+# All other stores describe what was on S3 when catalogued:
+#   start, end     first and last init on the store's axis (snapshot; `status` has the live range)
+#   init_hours     UTC hours of the inits present
+#   lead_hours     [first, last, step]
+#   n_locations    length of spatial_location (Aurora's latent grid has 259,200 cells)
+#   members        ensemble members, [] for a single run
+#   lat_range, lon_range, source, rollout_steps   (optional) when known
+#
+# v1p0 entries describe the frozen Aurora 1.0 pipeline; its own run config stays in
+# latents/v1p0/geos.json and sources.json.
+
+# --------------------------------------------------------------------------------------------
+# Sources: channelized model inputs
+# --------------------------------------------------------------------------------------------
+
+[sources.era5_v1p5]
+pipeline = "v1p5"
+kind = "era5"
+src_repo = "rwe/era5-0p25-6h-nonprod-ohio"
+src_branch = "main"
+store = "s3://kafou/aurora-v1p5-era5-samples.zarr"
+profile = "kafou"
+start = 2015-12-31T18:00:00
+end = 2026-11-24T18:00:00
+times_at_once = 120
+cpus = 4
+mem = "220G"
+notes = "ERA5 0.25° 6-hourly, 18 surface + 5x13 pressure-level channels. Upstream runs ~7 days behind real time. Sea ice (ci) is NaN over land, as expected."
+
+[sources.ecmwf_v1p5]
+pipeline = "v1p5"
+kind = "ecmwf"
+src_repo = "rwe/model-ecmwf-t0-nonprod-frankfurt"
+src_branch = "main"
+store = "s3://kafou/aurora-v1p5-ecmwf-samples.zarr"
+profile = "kafou"
+start = 2024-12-31T18:00:00
+end = 2026-12-03T06:00:00
+times_at_once = 120
+cpus = 4
+mem = "220G"
+notes = "ECMWF ENFO-T0 control (member 0). All Aurora 1.5 inputs exist only from 2024-01-01. NaN-scanned 2026-12-18: clean except sea ice over land, which is 0 instead of NaN from 2026-08-25T06."
+
+[sources.era5_v1p0]
+pipeline = "v1p0"
+kind = "era5"
+src_repo = "rwe/era5-0p25-6h-nonprod-ohio"
+src_branch = "main"
+store = "s3://kafou/aurora-era5-samples.zarr"
+profile = "kafou"
+start = 2016-01-01T00:00:00
+end = 2026-11-24T18:00:00
+times_at_once = 730
+cpus = 4
+mem = "220G"
+notes = "Aurora 1.0 inputs (4 surface + 5x13 pressure-level channels). Frozen with the v1p0 pipeline."
+
+[sources.ecmwf_v1p0]
+pipeline = "v1p0"
+kind = "ecmwf"
+src_repo = "rwe/model-ecmwf-t0-nonprod-frankfurt"
+src_branch = "main"
+store = "s3://kafou/aurora-ecmwf-samples.zarr"
+profile = "kafou"
+start = 2016-01-01T00:00:00
+end = 2026-06-01T18:00:00
+times_at_once = 730
+cpus = 4
+mem = "220G"
+notes = "Aurora 1.0 inputs. Has all-NaN blocks (~2017H2, ~2022H2, 2023-01-15 → 2024-02) the source repo doesn't. Frozen with the v1p0 pipeline."
+
+# --------------------------------------------------------------------------------------------
+# UK CAO
+# --------------------------------------------------------------------------------------------
+
+[stores.uk_a15_era5]
+project = "uk_cao"
+pipeline = "v1p5"
+state = "complete"
+model = "Aurora 1.5 deterministic (aurora-0.25-v1.5.ckpt)"
+ic = "ERA5"
+layout = "init"
+store = "s3://kafou-sailboat/uk_cao/data/aurora-v1p5-hourly-latents-uk.zarr"
+profile = "kafou"
+source = "era5_v1p5"
+start = 2021-01-01T00:00:00
+end = 2026-10-10T18:00:00
+rollout_steps = 8
+lat_range = [46.0, 62.0]
+lon_range = [-12.0, 4.0]
+
+[stores.uk_a15_ecmwf]
+project = "uk_cao"
+pipeline = "v1p5"
+state = "partial"
+model = "Aurora 1.5 deterministic (aurora-0.25-v1.5.ckpt)"
+ic = "ECMWF ENFO-T0 control (member 0)"
+layout = "init"
+store = "s3://kafou-sailboat/uk_cao/data/aurora-v1p5-ecmwf-hourly-latents-uk.zarr"
+profile = "kafou"
+source = "ecmwf_v1p5"
+start = 2025-01-01T00:00:00
+end = 2026-12-03T06:00:00
+rollout_steps = 8
+lat_range = [46.0, 62.0]
+lon_range = [-12.0, 4.0]
+notes = "Only the 4-init smoke test (2025-01-01) is written, 2026-12-03. Full backfill not yet submitted."
+
+[stores.uk_a15_era5_test]
+project = "uk_cao"
+pipeline = "v1p5"
+state = "test"
+model = "Aurora 1.5 deterministic (aurora-0.25-v1.5.ckpt)"
+ic = "ERA5"
+layout = "init"
+store = "s3://kafou-sailboat/uk_cao/data/aurora-v1p5-latents-uk.zarr"
+profile = "kafou"
+source = "era5_v1p5"
+start = 2025-01-06T00:00:00
+end = 2025-01-12T18:00:00
+rollout_steps = 8
+lat_range = [46.0, 62.0]
+lon_range = [-12.0, 4.0]
+notes = "8 of 28 inits, written 2026-10-19. Superseded by uk_a15_era5. Delete candidate; latents/checking_datasets.ipynb reads it."
+
+[stores.uk_a10_era5]
+project = "uk_cao"
+pipeline = "v1p0"
+state = "deprecated"
+model = "Aurora 0.25° Pretrained (aurora-0.25-pretrained.ckpt)"
+ic = "ERA5"
+layout = "init"
+store = "s3://kafou-sailboat/uk_cao/data/aurora-latents-uk.zarr"
+profile = "kafou"
+source = "era5_v1p0"
+start = 2016-01-01T06:00:00
+end = 2026-07-01T18:00:00
+init_hours = [0, 6, 12, 18]
+lead_hours = [6, 48, 6]
+n_locations = 1024
+members = []
+rollout_steps = 8
+lat_range = [46.0, 62.0]
+lon_range = [-12.0, 4.0]
+notes = "uk_a15_era5 covers 2021-01 onward only; 2016–2020 has no Aurora 1.5 replacement yet. Do not delete until it does or the project no longer needs those years."
+
+# --------------------------------------------------------------------------------------------
+# DE/DK intraday
+# --------------------------------------------------------------------------------------------
+
+[stores.dedk_a15_era5]
+project = "dedk_intraday"
+pipeline = "v1p5"
+state = "complete"
+model = "Aurora 1.5 deterministic (aurora-0.25-v1.5.ckpt)"
+ic = "ERA5"
+layout = "init"
+store = "s3://kafou-sailboat/dedk_intraday/data/aurora-v1p5-latents-dedk.zarr"
+profile = "kafou"
+source = "era5_v1p5"
+start = 2016-01-01T06:00:00
+end = 2026-10-10T18:00:00
+rollout_steps = 8
+lat_range = [46.5, 58.5]
+lon_range = [1.5, 19.5]
+
+[stores.dedk_pmf16]
+project = "dedk_intraday"
+pipeline = "pmf"
+state = "operational"
+model = "PMF v1.6: Aurora 0.25° Pretrained + bred vectors"
+ic = "ECMWF ENFO analyses ± bred vectors"
+layout = "init_member"
+store = "s3://kafou-sailboat/dedk_intraday/data/pmf1v6-lv.zarr"
+profile = "kafou"
+start = 2026-05-20T00:00:00
+end = 2026-12-18T12:00:00
+init_hours = [0, 12]
+lead_hours = [6, 48, 6]
+n_locations = 988
+members = ["0+1", "0-1", "1+1", "1-1"]
+lat_range = [46.5, 58.5]
+lon_range = [1.5, 19.5]
+notes = "Live feed, appended twice daily by PMF operations; end moves. To retire once its readers move to PMF 1.7. Candidate: dade_pmf17 (same box), not yet verified as a replacement. Model from pmf_configs/pmfv1p6_operational_config.json, not store attrs."
+
+[stores.dedk_a10_era5]
+project = "dedk_intraday"
+pipeline = "v1p0"
+state = "deprecated"
+superseded_by = "dedk_a15_era5"
+model = "Aurora 0.25° Pretrained (aurora-0.25-pretrained.ckpt)"
+ic = "ERA5"
+layout = "init"
+store = "s3://kafou-sailboat/dedk_intraday/data/aurora-latents-dedk.zarr"
+profile = "kafou"
+source = "era5_v1p0"
+start = 2016-01-01T00:00:00
+end = 2026-09-01T18:00:00
+init_hours = [0, 6, 12, 18]
+lead_hours = [6, 48, 6]
+n_locations = 988
+members = []
+rollout_steps = 8
+lat_range = [46.5, 58.5]
+lon_range = [1.5, 19.5]
+
+[stores.dedk_pmf16_backfill]
+project = "dedk_intraday"
+pipeline = "pmf"
+state = "deprecated"
+model = "PMF v1.6: Aurora 0.25° Pretrained + bred vectors"
+ic = "ECMWF ENFO analyses ± bred vectors"
+layout = "init_member"
+store = "s3://kafou-sailboat/dedk_intraday/data/pmf1v6-lv-backfill.zarr"
+profile = "kafou"
+start = 2025-08-01T00:00:00
+end = 2026-09-24T00:00:00
+init_hours = [0, 12]
+lead_hours = [6, 48, 6]
+n_locations = 988
+members = ["0+1", "0-1", "1+1", "1-1"]
+lat_range = [46.5, 58.5]
+lon_range = [1.5, 19.5]
+notes = "Some days have only the 00Z init. No PMF 1.7 DE/DK store covers 2025-08."
+
+[stores.dedk_pmf16_backfill_may2026]
+project = "dedk_intraday"
+pipeline = "pmf"
+state = "deprecated"
+model = "PMF v1.6: Aurora 0.25° Pretrained + bred vectors"
+ic = "ECMWF ENFO analyses ± bred vectors"
+layout = "init_member"
+store = "s3://kafou-sailboat/dedk_intraday/data/pmf1v6-lv-backfill-may-2026.zarr"
+profile = "kafou"
+start = 2026-04-30T00:00:00
+end = 2026-05-19T00:00:00
+init_hours = [0]
+lead_hours = [6, 48, 6]
+n_locations = 988
+members = ["0+1", "0-1", "1+1", "1-1"]
+lat_range = [46.5, 58.5]
+lon_range = [1.5, 19.5]
+
+[stores.dedk_a10_legacy]
+project = "dedk_intraday"
+pipeline = "v1p0"
+state = "deprecated"
+superseded_by = "dedk_a15_era5"
+model = "Aurora 0.25° Pretrained (assumed; store has no attrs)"
+ic = "ERA5 (assumed; store has no attrs)"
+layout = "init"
+store = "s3://kafou-sailboat/dedk"
+profile = "kafou"
+source = "era5_v1p0"
+start = 2016-01-01T00:00:00
+end = 2026-01-01T00:00:00
+init_hours = [0, 6, 12, 18]
+lead_hours = [6, 48, 6]
+n_locations = 988
+members = []
+rollout_steps = 8
+lat_range = [46.5, 58.5]
+lon_range = [1.5, 19.5]
+notes = "208 of 14,613 inits written. Delete candidate."
+
+[stores.dedk_pmf16_test]
+project = "dedk_intraday"
+pipeline = "pmf"
+state = "test"
+model = "PMF v1.6: Aurora 0.25° Pretrained + bred vectors"
+ic = "ECMWF ENFO analyses ± bred vectors"
+layout = "init_member"
+store = "s3://kafou-sailboat/dedk-intraday/pmf1v6-lv.zarr"
+profile = "kafou"
+start = 2026-05-20T00:00:00
+end = 2026-05-28T12:00:00
+init_hours = [0, 12]
+lead_hours = [6, 48, 6]
+n_locations = 988
+members = ["0+1", "0-1", "1+1", "1-1"]
+notes = "21 of 30 inits. Its 988 spatial indices differ from every other DE/DK store. Delete candidate."
+
+[stores.dedk_dummy]
+project = "dedk_intraday"
+pipeline = "unknown"
+state = "test"
+model = "None: dummy values for pipeline tests"
+ic = "None"
+layout = "init_member"
+store = "s3://kafou-sailboat/dedk-intraday/dummy-pmf-data.zarr"
+profile = "kafou"
+start = 2025-01-01T00:00:00
+end = 2025-02-01T18:00:00
+init_hours = [0, 6, 12, 18]
+lead_hours = [6, 48, 6]
+n_locations = 988
+members = ["0", "1", "2", "3", "4", "5"]
+lat_range = [46.5, 58.5]
+lon_range = [1.5, 19.5]
+notes = "Not real data. 8 of 128 inits. Delete candidate (23 GB)."
+
+[stores.dedk_aifs_era5]
+project = "dedk_intraday"
+pipeline = "aifs"
+state = "partial"
+model = "ECMWF AIFS (version not recorded)"
+ic = "ERA5 (from store name)"
+layout = "init"
+store = "s3://kafou-sailboat/latent-vectors/aifs/dkde-era5"
+profile = "kafou"
+start = 2016-01-01T00:00:00
+end = 2025-12-31T18:00:00
+init_hours = [0, 6, 12, 18]
+lead_hours = [6, 48, 6]
+n_locations = 117
+members = []
+notes = "12,308 of 14,612 inits (84%). Locations are on the AIFS grid; bounds not stored. Likely the only copy of this run."
+
+# --------------------------------------------------------------------------------------------
+# Probabilistic day-ahead DE
+# --------------------------------------------------------------------------------------------
+
+[stores.dade_pmf17]
+project = "probabilistic_da_de"
+pipeline = "pmf"
+state = "complete"
+model = "PMF v1.7: Aurora 1.5, checkpoint not recorded (likely ensemble)"
+ic = "ECMWF ENFO members 00, 01 × seeds 1p0, 1p1"
+layout = "sample"
+store = "s3://kafou-sailboat/probabilistic_da_de/data/pmf1v7-lv.zarr"
+profile = "kafou"
+start = 2025-09-01T00:00:00
+end = 2026-08-31T00:00:00
+init_hours = [0]
+lead_hours = [22, 47, 1]
+n_locations = 988
+members = ["00+1p0", "00+1p1", "01+1p0", "01+1p1"]
+lat_range = [46.5, 58.5]
+lon_range = [1.5, 19.5]
+notes = "1,460 samples = 365 days × 4 members. Cut from pmfv1p7_global."
+
+[stores.dade_pmf17_det]
+project = "probabilistic_da_de"
+pipeline = "pmf"
+state = "complete"
+model = "PMF v1.7: Aurora 1.5 deterministic (source bucket attrs: checkpoint \"deterministic\")"
+ic = "ECMWF ENFO-T0 control (member 0)"
+layout = "sample"
+store = "s3://kafou-sailboat/probabilistic_da_de/data/pmf1v7-det-lv.zarr"
+profile = "kafou"
+start = 2025-09-01T00:00:00
+end = 2025-12-31T00:00:00
+init_hours = [0]
+lead_hours = [22, 47, 1]
+n_locations = 988
+members = ["0"]
+lat_range = [46.5, 58.5]
+lon_range = [1.5, 19.5]
+notes = "Cut from pmfv1p7_det_global."
+
+[stores.dade_pmf17_control]
+project = "probabilistic_da_de"
+pipeline = "pmf"
+state = "complete"
+model = "PMF v1.7: Aurora 1.5, stochastic off, checkpoint not named"
+ic = "ECMWF ENFO-T0 control (member 0)"
+layout = "sample"
+store = "s3://kafou-sailboat/probabilistic_da_de/data/pmf1v7-control-lv.zarr"
+profile = "kafou"
+start = 2025-01-01T00:00:00
+end = 2025-12-31T00:00:00
+init_hours = [0]
+lead_hours = [22, 47, 1]
+n_locations = 988
+members = ["0"]
+lat_range = [46.5, 58.5]
+lon_range = [1.5, 19.5]
+notes = "Not the deterministic model: differs from pmfv1p7_det_global by 12% (lead 1) to 36% (lead 54) over PJM, 2025-09-01T00. Cut from pmfv1p7_control_global."
+
+[stores.dade_pmf16]
+project = "probabilistic_da_de"
+pipeline = "pmf"
+state = "deprecated"
+model = "PMF v1.6: Aurora 0.25° Pretrained + bred vectors"
+ic = "ECMWF ENFO analyses ± bred vectors"
+layout = "sample"
+store = "s3://kafou-sailboat/probabilistic_da_de/data/pmf1v6-lv.zarr"
+profile = "kafou"
+start = 2025-08-01T00:00:00
+end = 2026-12-07T00:00:00
+init_hours = [0]
+lead_hours = [18, 48, 6]
+n_locations = 988
+members = ["0+1", "0-1", "1+1", "1-1"]
+lat_range = [46.5, 58.5]
+lon_range = [1.5, 19.5]
+notes = "1,976 samples = 494 days × 4 members. dade_pmf17 covers only 2025-09-01 → 2026-08-31 of this range."
+
+# --------------------------------------------------------------------------------------------
+# PJM generation
+# --------------------------------------------------------------------------------------------
+
+[stores.pjm_a15_era5]
+project = "pjm_generation"
+pipeline = "v1p5"
+state = "complete"
+model = "Aurora 1.5 deterministic (aurora-0.25-v1.5.ckpt)"
+ic = "ERA5"
+layout = "init"
+store = "s3://kafou-sailboat/pjm_generation/data/aurora-v1p5-latents-pjm.zarr"
+profile = "kafou"
+source = "era5_v1p5"
+start = 2016-01-01T06:00:00
+end = 2026-11-24T18:00:00
+rollout_steps = 9
+lat_range = [34.0, 48.0]
+lon_range = [-97.0, -67.0]
+
+[stores.pjm_a15_ecmwf]
+project = "pjm_generation"
+pipeline = "v1p5"
+state = "complete"
+model = "Aurora 1.5 deterministic (aurora-0.25-v1.5.ckpt)"
+ic = "ECMWF ENFO-T0 control (member 0)"
+layout = "init"
+store = "s3://kafou-sailboat/pjm_generation/data/aurora-v1p5-ecmwf-latents-pjm.zarr"
+profile = "kafou"
+source = "ecmwf_v1p5"
+start = 2025-01-01T00:00:00
+end = 2026-12-03T06:00:00
+rollout_steps = 9
+lat_range = [34.0, 48.0]
+lon_range = [-97.0, -67.0]
+notes = "Backfill finished 2026-12-19 (SLURM 590301 + 590325–590340). `verify` 2026-12-21: all 2,806 inits written, none with NaN. Smoke test vs ERA5: corr 0.986–0.995."
+
+[stores.pjm_a10_era5]
+project = "pjm_generation"
+pipeline = "v1p0"
+state = "deprecated"
+superseded_by = "pjm_a15_era5"
+model = "Aurora 0.25° Pretrained (aurora-0.25-pretrained.ckpt)"
+ic = "ERA5"
+layout = "init"
+store = "s3://kafou-sailboat/pjm_generation/data/aurora-latents-pjm.zarr"
+profile = "kafou"
+source = "era5_v1p0"
+start = 2016-01-01T06:00:00
+end = 2026-11-24T18:00:00
+init_hours = [0, 6, 12, 18]
+lead_hours = [6, 48, 6]
+n_locations = 1680
+members = []
+rollout_steps = 8
+lat_range = [34.0, 48.0]
+lon_range = [-97.0, -67.0]
+
+[stores.pjm_pmf16]
+project = "pjm_generation"
+pipeline = "pmf"
+state = "deprecated"
+model = "PMF v1.6: Aurora 0.25° Pretrained + bred vectors"
+ic = "ECMWF ENFO analyses ± bred vectors"
+layout = "init_member"
+store = "s3://kafou-sailboat/pjm_generation/data/pmf1v6-lv.zarr"
+profile = "kafou"
+start = 2025-08-01T00:00:00
+end = 2026-11-24T12:00:00
+init_hours = [0, 12]
+lead_hours = [12, 24, 6]
+n_locations = 1680
+members = ["0+1", "0-1", "1+1", "1-1"]
+lat_range = [34.0, 48.0]
+lon_range = [-97.0, -67.0]
+notes = "No PMF 1.7 PJM store yet; pmfv1p7_global covers PJM from 2025-09 and could be cut to this box."
+
+# --------------------------------------------------------------------------------------------
+# ERCOT / Texas
+# --------------------------------------------------------------------------------------------
+
+[stores.ercot_a10_era5]
+project = "ercot"
+pipeline = "v1p0"
+state = "deprecated"
+model = "Aurora 0.25° Pretrained (aurora-0.25-pretrained.ckpt)"
+ic = "ERA5"
+layout = "init"
+store = "s3://kafou-sailboat/ercot-era5"
+profile = "kafou"
+source = "era5_v1p0"
+start = 2016-01-01T00:00:00
+end = 2025-11-17T00:00:00
+init_hours = [0, 6, 12, 18]
+lead_hours = [6, 48, 6]
+n_locations = 1024
+members = []
+rollout_steps = 8
+lat_range = [23.0, 39.0]
+lon_range = [-108.0, -92.0]
+notes = "No Aurora 1.5 replacement. The only remaining ERCOT latents; do not delete until one exists or the project is closed."
+
+[stores.ercot_empty]
+project = "ercot"
+pipeline = "v1p0"
+state = "empty"
+model = "Aurora 0.25° Pretrained (assumed; store has no attrs)"
+ic = "ERA5 (assumed; store has no attrs)"
+layout = "init"
+store = "s3://kafou-sailboat/ercot"
+profile = "kafou"
+start = 2016-01-01T00:00:00
+end = 2025-11-17T00:00:00
+init_hours = [0, 6, 12, 18]
+lead_hours = [6, 48, 6]
+n_locations = 1024
+members = []
+rollout_steps = 8
+lat_range = [23.0, 39.0]
+lon_range = [-108.0, -92.0]
+notes = "Empty shell (0 inits, 23 KB). Delete candidate."
+
+[stores.ercot_aifs_test]
+project = "ercot"
+pipeline = "aifs"
+state = "test"
+model = "ECMWF AIFS (version not recorded)"
+ic = "Not recorded"
+layout = "init"
+store = "s3://kafou-sailboat/aifs/ercot"
+profile = "kafou"
+start = 2024-01-01T06:00:00
+end = 2024-01-01T18:00:00
+init_hours = [6, 12, 18]
+lead_hours = [6, 6, 6]
+n_locations = 206
+members = []
+notes = "2 of 3 inits, ~1 MB. Delete candidate."
+
+[stores.texas_a10_era5]
+project = "alamo5_gusts"
+pipeline = "v1p0"
+state = "deprecated"
+model = "Aurora 0.25° Pretrained (aurora-0.25-pretrained.ckpt)"
+ic = "ERA5"
+layout = "init"
+store = "s3://kafou-sailboat/alamo5_gusts/data/aurora-latents-texas.zarr"
+profile = "kafou"
+source = "era5_v1p0"
+start = 2016-01-01T06:00:00
+end = 2026-07-01T18:00:00
+init_hours = [0, 6, 12, 18]
+lead_hours = [6, 48, 6]
+n_locations = 64
+members = []
+rollout_steps = 8
+lat_range = [28.0, 32.0]
+lon_range = [-102.0, -98.0]
+notes = "15,319 of 15,339 inits; 20 missing. No Aurora 1.5 replacement; do not delete until one exists or the project is closed."
+
+[stores.texas_pmf16]
+project = "alamo5_gusts"
+pipeline = "pmf"
+state = "deprecated"
+model = "PMF v1.6: Aurora 0.25° Pretrained + bred vectors"
+ic = "ECMWF ENFO analyses ± bred vectors"
+layout = "init_member"
+store = "s3://kafou-sailboat/alamo5_gusts/data/pmf1v6-lv.zarr"
+profile = "kafou"
+start = 2026-05-19T12:00:00
+end = 2026-09-15T00:00:00
+init_hours = [0, 12]
+lead_hours = [6, 48, 6]
+n_locations = 64
+members = ["0+1", "0-1", "1+1", "1-1"]
+lat_range = [28.0, 32.0]
+lon_range = [-102.0, -98.0]
+notes = "Some 12Z inits missing from the axis. No PMF 1.7 replacement."
+
+# --------------------------------------------------------------------------------------------
+# PMF v1.7 global buckets (outside kafou-sailboat; the dade_pmf17* stores are cut from these)
+# --------------------------------------------------------------------------------------------
+
+[stores.pmfv1p7_global]
+project = "pmf"
+pipeline = "pmf"
+state = "complete"
+model = "PMF v1.7: Aurora 1.5, checkpoint not recorded (no attrs)"
+ic = "ECMWF ENFO members 00, 01 × seeds 1p0, 1p1"
+layout = "per_init_zarr"
+store = "s3://pmfv1p7-latents"
+profile = "kafou"
+start = 2025-09-01T00:00:00
+end = 2026-11-30T12:00:00
+init_hours = [0, 12]
+lead_hours = [1, 54, 1]
+n_locations = 259200
+members = ["00+1p0", "00+1p1", "01+1p0", "01+1p1"]
+notes = "Whole globe, 912 inits, 187.8 TB. One 1 GB chunk per lead: a regional cut reads the full chunk."
+
+[stores.pmfv1p7_det_global]
+project = "pmf"
+pipeline = "pmf"
+state = "complete"
+model = "PMF v1.7: Aurora 1.5 deterministic (attrs: checkpoint \"deterministic\")"
+ic = "ECMWF ENFO-T0 control (member 0)"
+layout = "per_init_zarr"
+store = "s3://pmfv1p7-det-latents"
+profile = "kafou"
+start = 2025-09-01T00:00:00
+end = 2025-12-31T12:00:00
+init_hours = [0, 12]
+lead_hours = [1, 60, 1]
+n_locations = 259200
+members = ["0"]
+notes = "Whole globe, 244 inits, 13.9 TB. Created 2026-12-16 from rwx_pmf d28c684+dirty. Comparison with pjm_a15_ecmwf pending."
+
+[stores.pmfv1p7_control_global]
+project = "pmf"
+pipeline = "pmf"
+state = "complete"
+model = "PMF v1.7: Aurora 1.5, stochastic off, checkpoint not named"
+ic = "ECMWF ENFO-T0 control (member 0)"
+layout = "per_init_zarr"
+store = "s3://pmfv1p7-control-latents"
+profile = "kafou"
+start = 2025-01-01T00:00:00
+end = 2025-12-31T12:00:00
+init_hours = [0, 12]
+lead_hours = [1, 60, 1]
+n_locations = 259200
+members = ["0"]
+notes = "Whole globe, 730 inits, 41.7 TB. Differs from pmfv1p7_det_global; see dade_pmf17_control."
